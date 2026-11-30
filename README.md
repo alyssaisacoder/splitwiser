@@ -1,4 +1,4 @@
-# Trip Tab
+# Splitwiser
 
 A phone app for group trips: log what everyone spends in any currency, keep flights and hotels in one place, and see who owes whom in SGD at the end.
 

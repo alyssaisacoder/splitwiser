@@ -1,4 +1,4 @@
-/* Trip Tab: rail-ticket red band, white paper, stub-style entries, bottom tab bar */
+/* Splitwiser: rail-ticket red band, white paper, stub-style entries, bottom tab bar */
 :root{color-scheme:light dark;
 --bg:light-dark(#ffffff,#121214);--ink:light-dark(#18181b,#f1f0ee);--mute:light-dark(#6b6b73,#a3a3ab);
 --line:light-dark(#e7e5e2,#2c2c31);--card:light-dark(#f6f5f3,#1c1c20);--field:light-dark(#fff,#18181c);

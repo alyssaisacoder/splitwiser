@@ -1,5 +1,5 @@
 rules_version = '2';
-// Trip Tab security rules.
+// Splitwiser security rules.
 // - Only people the trip creator has approved can see or change a trip.
 // - Joining needs the trip password AND the creator's approval.
 // - The creator can't approve more people than the trip's head count.

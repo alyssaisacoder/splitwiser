@@ -1,4 +1,4 @@
-// Trip Tab — shared group-trip expenses. Plain JavaScript, no build step.
+// Splitwiser — shared group-trip expenses. Plain JavaScript, no build step.
 import { firebaseConfig } from './config.js';
 import { COUNTRIES, AIRPORT_UTC } from './data.js';
 
@@ -352,12 +352,12 @@ function render(fromData) {
 function header() {
   const t = S.trip;
   if (S.view === 'wizard') return `<div class="pad"><h1>New trip</h1><p>Step ${S.wiz.step} of 5 · ${['Name and dates', 'Countries and currencies', 'Who’s going', 'Flights', 'Hotels'][S.wiz.step - 1]}</p><div class="steps">${[1, 2, 3, 4, 5].map(i => `<i class="${i <= S.wiz.step ? 'on' : ''}"></i>`).join('')}</div></div>`;
-  if (S.view !== 'trip' || !t) return `<div class="pad"><h1>Trip Tab</h1><p>Shared trip spending, flights and hotels in one place.</p></div>`;
+  if (S.view !== 'trip' || !t) return `<div class="pad"><h1>Splitwiser</h1><p>Shared trip spending, flights and hotels in one place.</p></div>`;
   const me = myId();
   return `<div class="pad"><div class="hrow"><div><button class="back" data-act="home">‹ All trips</button><h1>${esc(t.name)}</h1><p>${esc(drange(t.start, t.end))} · ${active().length} of ${t.pax} people${me ? ' · you are ' + esc(nameOf(me)) : ''}</p></div></div></div>`;
 }
 function statusView() {
-  if (S.configMissing) return `<h2>Almost ready</h2><p>This copy of Trip Tab isn’t connected to a database yet. Add your Firebase settings to <b>config.js</b>.</p>`;
+  if (S.configMissing) return `<h2>Almost ready</h2><p>This copy of Splitwiser isn’t connected to a database yet. Add your Firebase settings to <b>config.js</b>.</p>`;
   if (S.failed) return `<h2>Can’t connect</h2><p class="muted">${esc(S.failed)}</p><button class="btn primary" onclick="location.reload()">Try again</button>`;
   return `<p class="muted" style="margin-top:20px">Connecting…</p>`;
 }
@@ -574,7 +574,7 @@ function downloadICS(it) {
   const e = utcMs(d.arrive, d.to) || s + 2 * 36e5; const z = ms => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
   const txt = v => String(v || '').replace(/[\\;,]/g, m => '\\' + m).replace(/\n/g, '\\n');
   const name = flightHead(it);
-  const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Trip Tab//EN', 'BEGIN:VEVENT', 'UID:' + it.id + '@triptab', 'DTSTAMP:' + z(Date.now()), 'DTSTART:' + z(s), 'DTEND:' + z(e),
+  const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Splitwiser//EN', 'BEGIN:VEVENT', 'UID:' + it.id + '@splitwiser', 'DTSTAMP:' + z(Date.now()), 'DTSTART:' + z(s), 'DTEND:' + z(e),
     'SUMMARY:' + txt(`${name} ${d.from || ''}→${d.to || ''}`), 'LOCATION:' + txt([d.fromName || d.from, d.fromTerminal].filter(Boolean).join(' ')),
     'DESCRIPTION:' + txt([d.ref && 'Booking ' + d.ref, d.pnr && 'PNR ' + d.pnr, d.seats && 'Seats ' + d.seats].filter(Boolean).join('\n')),
     'BEGIN:VALARM', 'TRIGGER:-PT24H', 'ACTION:DISPLAY', 'DESCRIPTION:' + txt(`Online check-in for ${name} should be open. Check in and pick seats.`), 'END:VALARM',
@@ -931,7 +931,7 @@ function reportHTML() {
   ${stays.length ? `<h2 class="pb">Hotels</h2><table>${tr(['Hotel', 'Dates', 'Reservation', 'Cost'], 'th')}${stays.map(s => { const d = s.details || {}; return tr([esc(s.title), esc(`${dshort(d.checkIn)} – ${dshort(d.checkOut)}`), esc(d.ref || ''), Number(s.amount) ? fmt(Number(s.amount), s.cur) : '']); }).join('')}</table>` : ''}
   <h2 class="pb">Statement</h2><table>${tr(['Date', 'Description', 'Paid by / split', 'Amount', 'SGD'], 'th')}${exp.map(i => { const s = toSGD(Number(i.amount), i.cur, i.rate); return tr([esc(dshort(itemDate(i))), esc(i.title), esc((i.split?.mode === 'none' ? '' : nameOf(i.paidBy) + ' · ') + splitText(i)), fmt(Number(i.amount), i.cur), s == null ? '—' : fmt(s, 'SGD')]); }).join('')}${tr(['', '<b>Total</b>', '', '', `<b>${fmt(total, 'SGD')}</b>`])}</table>
   ${pays.length ? `<h2 class="pb">Transfers</h2><table>${pays.map(p => tr([esc(dshort(p.date)), `${esc(nameOf(p.from))} paid ${esc(nameOf(p.to))}`, fmt(Number(p.amount), 'SGD')])).join('')}</table>` : ''}
-  <p class="pb rnote">Rates per 1 SGD: ${esc(Object.entries(t.rates || {}).map(([c, r]) => `${c} ${r}`).join(', ') || 'SGD only')}. Exported ${esc(new Date().toLocaleString('en-SG'))} from Trip Tab.</p></div>`;
+  <p class="pb rnote">Rates per 1 SGD: ${esc(Object.entries(t.rates || {}).map(([c, r]) => `${c} ${r}`).join(', ') || 'SGD only')}. Exported ${esc(new Date().toLocaleString('en-SG'))} from Splitwiser.</p></div>`;
 }
 async function exportPDF(st) {
   st.className = 'status busy'; st.textContent = 'Building the PDF…';
@@ -991,8 +991,8 @@ document.addEventListener('click', async e => {
     if (S.tripId === id) { stopTrip(); S.tripId = null; S.trip = null; S.view = 'home'; } render(); toast('Removed from this phone');
   }
   else if (act === 'share') {
-    const url = inviteLink(t.id); const text = `Join "${t.name}" on Trip Tab to log trip spending. I’ll send the password separately.`;
-    if (navigator.share) { try { await navigator.share({ title: 'Trip Tab', text, url }); } catch (x) { } }
+    const url = inviteLink(t.id); const text = `Join "${t.name}" on Splitwiser to log trip spending. I’ll send the password separately.`;
+    if (navigator.share) { try { await navigator.share({ title: 'Splitwiser', text, url }); } catch (x) { } }
     else { try { await navigator.clipboard.writeText(text + ' ' + url); toast('Invite link copied'); } catch (x) { toast('Copy the link above'); } }
   }
   else if (act === 'copycode') { try { await navigator.clipboard.writeText(t.id); toast('Trip code copied'); } catch (x) { toast(t.id); } }

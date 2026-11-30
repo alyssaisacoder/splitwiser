@@ -1,7 +1,7 @@
 {
-  "name": "Trip Tab",
-  "short_name": "Trip Tab",
-  "description": "Log shared trip spending, see flights and hotels, and settle who owes whom.",
+  "name": "Splitwiser",
+  "short_name": "Splitwiser",
+  "description": "Split group trip spending, keep flights and hotels in one place, and settle who owes whom.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
