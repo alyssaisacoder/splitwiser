@@ -1,0 +1,1061 @@
+// Trip Tab — shared group-trip expenses. Plain JavaScript, no build step.
+import { firebaseConfig } from './config.js';
+import { COUNTRIES, AIRPORT_UTC } from './data.js';
+
+/* ================= constants & helpers ================= */
+const CATS = {
+  flight: { l: 'Flight', g: 'travel', c: '#2f6fde' }, transport: { l: 'Transport', g: 'travel', c: '#7653d6' },
+  stay: { l: 'Hotel', g: 'stays', c: '#0e8a78' }, food: { l: 'Food', g: 'spend', c: '#e2412b' },
+  activity: { l: 'Activity', g: 'spend', c: '#c97f00' }, shopping: { l: 'Shopping', g: 'spend', c: '#c23d8a' },
+  other: { l: 'Other', g: 'spend', c: '#6b7280' }
+};
+const DETAILS = {
+  flight: [['airline', 'Airline'], ['flightNo', 'Flight no.'], ['from', 'From (airport code)'], ['fromTerminal', 'Departure terminal'], ['to', 'To (airport code)'], ['toTerminal', 'Arrival terminal'],
+    ['depart', 'Departs (local time)', 'datetime-local'], ['arrive', 'Arrives (local time)', 'datetime-local'], ['gate', 'Gate'], ['ref', 'Booking / reservation no.'], ['pnr', 'Airline booking code (PNR)'], ['seats', 'Seats'], ['fromName', 'From airport name'], ['toName', 'To airport name']],
+  transport: [['from', 'From'], ['to', 'To'], ['depart', 'Departs', 'datetime-local'], ['ref', 'Booking ref']],
+  stay: [['checkIn', 'Check-in', 'date'], ['checkOut', 'Check-out', 'date'], ['address', 'Address'], ['ref', 'Reservation no.'], ['room', 'Room'], ['phone', 'Hotel phone']]
+};
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const r2 = n => Math.round(n * 100) / 100;
+const pad = n => String(n).padStart(2, '0');
+const today = () => { const d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
+const isDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s || '');
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const ls = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { } }
+};
+function dshort(s) { if (!/^\d{4}-\d{2}-\d{2}/.test(s || '')) return ''; const [, m, d] = s.slice(0, 10).split('-'); return +d + ' ' + MON[+m - 1]; }
+function dlong(s) { if (!isDate(s)) return 'No date'; const d = new Date(s + 'T00:00:00'); return WD[d.getDay()] + ' ' + dshort(s) + ' ' + s.slice(0, 4); }
+function hm(s) { return s && s.length > 10 ? s.slice(11, 16) : ''; }
+function drange(a, b) {
+  if (!isDate(a)) return ''; if (!isDate(b) || a === b) return dshort(a) + ' ' + a.slice(0, 4);
+  const [ya, ma] = a.split('-'), [yb, mb] = b.split('-'); const da = +a.slice(8), db = +b.slice(8);
+  if (ya === yb && ma === mb) return da + '–' + db + ' ' + MON[+ma - 1] + ' ' + ya;
+  if (ya === yb) return dshort(a) + ' – ' + dshort(b) + ' ' + ya; return dshort(a) + ' ' + ya + ' – ' + dshort(b) + ' ' + yb;
+}
+function nights(a, b) { if (!isDate(a) || !isDate(b)) return 0; return Math.round((Date.parse(b) - Date.parse(a)) / 864e5); }
+function fmt(n, cur) {
+  if (n == null || n === '' || isNaN(n)) return '—'; cur = (cur || 'SGD').toUpperCase();
+  if (cur === 'SGD') return (n < 0 ? '-' : '') + 'S$' + Math.abs(n).toLocaleString('en-SG', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  try { return new Intl.NumberFormat('en-SG', { style: 'currency', currency: cur, currencyDisplay: 'narrowSymbol' }).format(n); } catch (e) { return cur + ' ' + Number(n).toFixed(2); }
+}
+const num = v => { if (v == null || v === '') return null; const n = Number(String(v).replace(/[^0-9.\-]/g, '')); return isFinite(n) ? n : null; };
+let toastT;
+function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 2800); }
+const httpsOnly = u => /^https:\/\//.test(u) ? u : '#';
+
+/* ================= state ================= */
+const S = {
+  store: null, uid: null, ready: false, view: 'home',
+  trips: ls.get('tt-trips2', []), tripId: null, trip: null, items: [], itemsLoaded: false, requests: [],
+  tab: ls.get('tt-tab', 'overview'), showSGD: true,
+  edit: null, back: null, stmt: { who: '', cat: '', q: '', newest: true }, unsub: [], reqSubs: {}, imgCache: {}, wiz: null, pw: null
+};
+const members = () => S.trip?.members || [];
+const active = () => members().filter(m => !m.left);
+const nameOf = id => members().find(m => m.id === id)?.name || 'Someone';
+const myId = () => members().find(m => m.uid && m.uid === S.uid)?.id || '';
+const isOwner = () => !!S.trip && S.trip.owner === S.uid;
+const curList = () => Object.keys(S.trip?.rates || {});
+function perSGD(cur, ov) { if (!cur || cur === 'SGD') return 1; const r = Number(ov) || Number(S.trip?.rates?.[cur]); return r > 0 ? r : null; }
+function toSGD(amt, cur, ov) { const r = perSGD(cur, ov); return r && amt != null ? amt / r : null; }
+function defDate() { const t = today(), tr = S.trip; if (tr?.start && tr?.end && (t < tr.start || t > tr.end)) return tr.start; return t; }
+const expenses = () => S.items.filter(i => i.cat !== 'payment');
+const itemDate = i => i.date || i.details?.checkIn || (i.details?.depart || '').slice(0, 10) || '';
+function saveTrips() { ls.set('tt-trips2', S.trips); }
+function upsertTrip(e) { const i = S.trips.findIndex(x => x.id === e.id); if (i < 0) S.trips.push(e); else S.trips[i] = { ...S.trips[i], ...e }; saveTrips(); }
+
+/* ================= money maths ================= */
+function shares(it, sgd) {
+  const ids = members().map(m => m.id); const sp = it.split || { mode: 'equal' }; const out = {};
+  if (sp.mode === 'custom') {
+    const c = sp.custom || {}; let sum = 0; for (const id of ids) sum += Number(c[id]) || 0; if (sum <= 0) return out;
+    for (const id of ids) { const v = Number(c[id]) || 0; if (v) out[id] = sgd * v / sum; } return out;
+  }
+  const who = (sp.ids && sp.ids.length ? sp.ids : active().map(m => m.id)).filter(id => ids.includes(id)); if (!who.length) return out;
+  for (const id of who) out[id] = sgd / who.length; return out;
+}
+function ledger() {
+  const b = {}; for (const m of members()) b[m.id] = { paid: 0, share: 0, net: 0 };
+  let missing = 0, total = 0; const cats = {}, byCur = {};
+  for (const it of S.items) {
+    if (it.cat === 'payment') { const a = Number(it.amount) || 0; if (b[it.from]) b[it.from].net += a; if (b[it.to]) b[it.to].net -= a; continue; }
+    const amt = Number(it.amount); if (!(amt > 0)) continue;
+    byCur[it.cur || 'SGD'] = (byCur[it.cur || 'SGD'] || 0) + amt;
+    const sgd = toSGD(amt, it.cur, it.rate); if (sgd == null) { missing++; continue; }
+    total += sgd; cats[it.cat] = (cats[it.cat] || 0) + sgd;
+    if (it.split?.mode === 'none' || !b[it.paidBy]) continue;
+    b[it.paidBy].paid += sgd; b[it.paidBy].net += sgd;
+    const sh = shares(it, sgd); for (const id in sh) if (b[id]) { b[id].share += sh[id]; b[id].net -= sh[id]; }
+  }
+  return { b, missing, total, cats, byCur };
+}
+export function settle(b) {
+  const ids = Object.keys(b); const c = {}; let sum = 0;
+  for (const id of ids) { c[id] = Math.round(b[id].net * 100); sum += c[id]; }
+  if (sum && ids.length) { const big = ids.reduce((x, y) => Math.abs(c[y]) > Math.abs(c[x]) ? y : x); c[big] -= sum; }
+  const cr = [], dr = []; for (const id of ids) { if (c[id] > 0) cr.push([id, c[id]]); else if (c[id] < 0) dr.push([id, -c[id]]); }
+  cr.sort((x, y) => y[1] - x[1]); dr.sort((x, y) => y[1] - x[1]); const out = []; let i = 0, j = 0;
+  while (i < dr.length && j < cr.length) {
+    const a = Math.min(dr[i][1], cr[j][1]); if (a > 0) out.push({ from: dr[i][0], to: cr[j][0], amount: a / 100 });
+    dr[i][1] -= a; cr[j][1] -= a; if (!dr[i][1]) i++; if (!cr[j][1]) j++;
+  }
+  return out;
+}
+
+/* ================= reading photos on the phone (free) ================= */
+const normText = raw => String(raw || '').replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+  .replace(/[，]/g, ',').replace(/[．]/g, '.').replace(/[￥]/g, '¥').replace(/[：]/g, ':');
+export function parseReceipt(raw, fallbackCur) {
+  const t = normText(raw); const lines = t.split(/\n+/).map(l => l.trim()).filter(Boolean);
+  let cur = fallbackCur || 'SGD';
+  if (/[¥円]/.test(t)) cur = /元|RMB|CNY/.test(t) ? 'CNY' : 'JPY'; else if (/[₩원]|KRW/.test(t)) cur = 'KRW'; else if (/S\$|SGD/.test(t)) cur = 'SGD';
+  else if (/NT\$|TWD/.test(t)) cur = 'TWD'; else if (/HK\$|HKD/.test(t)) cur = 'HKD'; else if (/฿|THB|บาท/.test(t)) cur = 'THB'; else if (/\bRM\b|MYR/.test(t)) cur = 'MYR';
+  const zeroDec = ['JPY', 'KRW', 'TWD', 'VND', 'IDR'].includes(cur);
+  const amountsIn = l => {
+    if (/(tel|phone|fax|電話|전화|〒|no\.|#|card|カード|카드번호|reg|invoice|receipt\s*no|伝票|번호)/i.test(l) && !/(total|合計|합계|금액)/i.test(l)) return [];
+    const out = []; const re = /(?:^|[^\d:\/\-])((?:\d{1,3}(?:[,.]\d{3})+|\d+)(?:\.\d{1,2})?)(?![\d:\/\-%])/g; let m;
+    while ((m = re.exec(l))) {
+      let s = m[1]; if (zeroDec) s = s.replace(/[,.](?=\d{3}(\D|$))/g, ''); else s = s.replace(/,(?=\d{3})/g, '');
+      const v = Number(s); if (isFinite(v) && v > 0 && v < 1e9) out.push(v);
+    }
+    return out;
+  };
+  const strong = /(grand\s*total|total|amount\s*due|balance\s*due|合\s*計|お会計|ご請求|総\s*計|税込|お支払|합\s*계|총\s*액|결제\s*금액|받을\s*금액|청구\s*금액|总\s*计|合\s*计|實\s*收|实\s*收|应\s*付)/i;
+  const weak = /(sub\s*total|小\s*計|小\s*计|お預|預り|お釣|釣銭|change|cash|tendered|현금|거스름|받은|找零)/i;
+  let best = null;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i]; if (!strong.test(l) || (weak.test(l) && !/(grand|合計|합계)/i.test(l))) continue;
+    let a = amountsIn(l); if (!a.length && lines[i + 1]) a = amountsIn(lines[i + 1]);
+    if (a.length) { const v = Math.max(...a); if (best == null || v >= best) best = v; }
+  }
+  if (best == null) {
+    const all = []; for (const l of lines) { if (weak.test(l)) continue; for (const v of amountsIn(l)) if (!(v >= 1900 && v <= 2100 && Number.isInteger(v))) all.push(v); }
+    if (all.length) best = Math.max(...all);
+  }
+  const date = findDates(t)[0] || null;
+  const time = (t.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/) || []).slice(1, 3);
+  const title = (lines.find(l => /[A-Za-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]{2,}/.test(l) && !strong.test(l) && !/(receipt|領収|영수증|tel|date|日付)/i.test(l)) || '').slice(0, 60);
+  return { amount: best, cur, date, time: time.length ? pad(+time[0]) + ':' + time[1] : '', title };
+}
+const MONRE = '(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\.?';
+function findDates(t) {
+  const out = []; const push = (y, m, d, idx) => { m = +m; d = +d; if (m >= 1 && m <= 12 && d >= 1 && d <= 31) out.push({ v: y + '-' + pad(m) + '-' + pad(d), idx }); };
+  let m; let re = /(20\d{2})\s*[\/.\-年]\s*(\d{1,2})\s*[\/.\-月]\s*(\d{1,2})/g; while ((m = re.exec(t))) push(m[1], m[2], m[3], m.index);
+  re = new RegExp(MONRE + '\\s*(\\d{1,2})(?:st|nd|rd|th)?,?\\s*(20\\d{2})', 'gi'); while ((m = re.exec(t))) push(m[3], MON.indexOf(m[1].slice(0, 3)) + 1, m[2], m.index);
+  re = new RegExp('(\\d{1,2})\\s+' + MONRE + ',?\\s*(20\\d{2})', 'gi'); while ((m = re.exec(t))) push(m[3], MON.indexOf(m[2].slice(0, 3).replace(/^./, c => c.toUpperCase())) + 1, m[1], m.index);
+  re = /\b(\d{1,2})[\/.\-](\d{1,2})[\/.\-](20\d{2})\b/g; while ((m = re.exec(t))) push(m[3], m[2], m[1], m.index);
+  return out.sort((a, b) => a.idx - b.idx).map(x => x.v);
+}
+// Booking screenshots (trip.com, airline apps, emails). The phone reads columns separately,
+// so times, airports and flight numbers are collected in order and paired up per date block.
+export function parseFlights(raw) {
+  const t = normText(raw); const lines = t.split(/\n/).map(l => l.trim());
+  const ref = (t.match(/Booking\s*(?:No\.?|number|ref(?:erence)?|ID)\s*[:#]?\s*([A-Z0-9]{5,})/i) || [])[1] || '';
+  const pnr = (t.match(/(?:PNR|Airline\s*(?:booking\s*)?(?:ref(?:erence)?|code)|Booking\s*code|Record\s*locator|Confirmation\s*(?:code|number))\s*[:#]?\s*([A-Z0-9]{5,8})\b/i) || [])[1] || '';
+  const blocks = []; let cur = null; const hdr = new RegExp('^\\W*' + MONRE + '\\s*(\\d{1,2}),?\\s*(20\\d{2})', 'i');
+  for (const l of lines) {
+    const h = l.match(hdr); if (h) { cur = { y: +h[3], m: MON.indexOf(h[1].slice(0, 3)) + 1, d: +h[2], lines: [] }; blocks.push(cur); continue; }
+    if (!cur) { const d = findDates(l)[0]; if (d && /(depart|flight|date)/i.test(l)) { cur = { y: +d.slice(0, 4), m: +d.slice(5, 7), d: +d.slice(8), lines: [] }; blocks.push(cur); continue; } }
+    if (cur) cur.lines.push(l);
+  }
+  if (!blocks.length) blocks.push({ y: new Date().getFullYear(), m: 0, d: 0, lines });
+  const legs = [];
+  for (const b of blocks) {
+    const times = [], airports = [], flights = []; let dm = b.m, dd = b.d, dy = b.y;
+    const mdRe = new RegExp('^' + MONRE + '\\s*(\\d{1,2})$', 'i');
+    for (const l of b.lines) {
+      const md = l.match(mdRe); if (md) { const m = MON.indexOf(md[1].slice(0, 3)) + 1; dy = m < b.m ? b.y + 1 : b.y; dm = m; dd = +md[2]; continue; }
+      const tm = l.match(/(?:^|\s)([01]?\d|2[0-3]):([0-5]\d)(?!\s*[hm]\b)(?:\s|$)/);
+      if (tm && !/\d+h\s*\d*m/.test(l)) times.push({ t: pad(+tm[1]) + ':' + tm[2], d: dm ? dy + '-' + pad(dm) + '-' + pad(dd) : '' });
+      const ap = l.match(/(?:^|\s|\d)([A-Z]{3})\s+([A-Z][A-Za-z.'\- ]{2,}?)(?:\s+(T\s?\d+[A-Z]?|Terminal\s*\d+))?\s*[>›]?\s*$/);
+      if (ap && !/(Air|Airways|Airlines|class|Economy|Business)\b/.test(ap[2])) airports.push({ code: ap[1], name: ap[2].trim().replace(/\s+Intl\.?$/, ' International'), term: (ap[3] || '').replace(/Terminal\s*/i, 'T').replace(/\s/g, '') });
+      if (!/(Airbus|Boeing|Embraer|ATR|Bombardier|aircraft)/i.test(l)) {
+        const fl = l.match(/([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,3})\s+([A-Z][A-Z0-9]|[0-9][A-Z])\s?(\d{1,4})\b/);
+        if (fl && /(Air|Airways|Airlines|Aviation|Jet|Scoot|AirAsia|Cathay|Lines|Express|Peach|Jin|Jeju|T'way|ANA|JAL|Pacific)/i.test(fl[1] + ' ' + l)) flights.push({ airline: fl[1].replace(/^(?:[a-z@&]\s+)/, ''), no: fl[2] + fl[3], cabin: (l.match(/(Economy|Premium Economy|Business|First)/i) || [])[1] || '' });
+      }
+    }
+    for (let i = 0; i < flights.length; i++) {
+      const dep = airports[2 * i], arr = airports[2 * i + 1], td = times[2 * i], ta = times[2 * i + 1];
+      legs.push({
+        airline: flights[i].airline, flightNo: flights[i].no, from: dep?.code || '', fromName: dep?.name || '', fromTerminal: dep?.term || '',
+        to: arr?.code || '', toName: arr?.name || '', toTerminal: arr?.term || '', depart: td && td.d ? td.d + 'T' + td.t : '', arrive: ta && ta.d ? ta.d + 'T' + ta.t : '', ref, pnr, cabin: flights[i].cabin
+      });
+    }
+  }
+  return legs;
+}
+export function parseHotel(raw) {
+  const t = normText(raw); const lines = t.split(/\n+/).map(l => l.trim()).filter(Boolean);
+  const name = (lines.find(l => /(hotel|inn|resort|hostel|suites|ryokan|residence|lodge|villa|apartment|ホテル|旅館|호텔|리조트|酒店|飯店|饭店)/i.test(l) && l.length < 70 && !/(booking|reservation|confirm|policy)/i.test(l)) || '').replace(/[>›]\s*$/, '').trim();
+  const ds = findDates(t); let checkIn = '', checkOut = '';
+  const ci = t.search(/check[\s-]*in|チェックイン|체크인|入住/i), co = t.search(/check[\s-]*out|チェックアウト|체크아웃|退房/i);
+  if (ci >= 0) checkIn = findDates(t.slice(ci))[0] || ''; if (co >= 0) checkOut = findDates(t.slice(co))[0] || '';
+  if (!checkIn && ds.length) checkIn = [...ds].sort()[0]; if (!checkOut && ds.length > 1) checkOut = [...ds].sort().find(d => d > checkIn) || '';
+  const ref = (t.match(/(?:(?:Booking|Reservation|Confirmation|Order)\s*(?:No\.?|number|ID|#|code)|予約番号|確認番号|예약\s*번호|订单号|預訂編號)\s*[:#：]?\s*([A-Z0-9\-]{5,})/i) || [])[1] || '';
+  const address = (lines.find(l => /(\d.*(street|st\.|road|rd\.|avenue|ave|-ku|ku,|chome|丁目|ward|市|区|구|로\s?\d|길|dong)|address)/i.test(l)) || '').replace(/^address\s*[:：]?\s*/i, '').slice(0, 120);
+  return { title: name.slice(0, 80), checkIn, checkOut, ref, address };
+}
+let tessLoad = null;
+function loadScript(src, globalName) {
+  if (window[globalName]) return Promise.resolve(window[globalName]);
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = () => res(window[globalName]); s.onerror = () => rej(new Error('load ' + src)); document.head.appendChild(s); });
+}
+async function readImage(blob, lang, onProgress) {
+  const T = await (tessLoad ||= loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js', 'Tesseract').catch(e => { tessLoad = null; throw e; }));
+  const w = await T.createWorker(lang, 1, { logger: m => { if (m.status === 'recognizing text') onProgress(Math.round(m.progress * 100)); } });
+  try { const { data } = await w.recognize(blob); return data.text || ''; } finally { w.terminate(); }
+}
+function ocrLang(curs) { const l = ['eng']; if (curs.includes('JPY')) l.push('jpn'); if (curs.includes('KRW')) l.push('kor'); if (curs.includes('CNY') || curs.includes('TWD') || curs.includes('HKD')) l.push(curs.includes('CNY') ? 'chi_sim' : 'chi_tra'); return l.slice(0, 3).join('+'); }
+
+/* ================= exchange rates ================= */
+async function fetchRates(curs) {
+  curs = curs.filter(c => c !== 'SGD'); if (!curs.length) return { rates: {}, note: '' };
+  try {
+    const j = await (await fetch('https://open.er-api.com/v6/latest/SGD')).json(); if (j.result !== 'success') throw 0;
+    const rates = {}; for (const c of curs) if (j.rates[c]) rates[c] = Number(j.rates[c].toPrecision(5));
+    return { rates, note: `Rates from ExchangeRate-API, ${String(j.time_last_update_utc || '').slice(5, 16)}.` };
+  } catch (e) {
+    try {
+      const j = await (await fetch('https://api.frankfurter.app/latest?from=SGD&to=' + curs.join(','))).json();
+      const rates = {}; for (const c of curs) if (j.rates?.[c]) rates[c] = Number(Number(j.rates[c]).toPrecision(5));
+      return { rates, note: `Rates from the European Central Bank, ${j.date}.` };
+    } catch (x) { return null; }
+  }
+}
+
+/* ================= images ================= */
+async function shrink(file, max, q) {
+  try {
+    const bmp = await createImageBitmap(file); const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas'); c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    return await new Promise(r => c.toBlob(b => r(b || file), 'image/jpeg', q));
+  } catch (e) { return file; }
+}
+const blobURL = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(b); });
+async function imageForStore(blob) {
+  for (const [mx, q] of [[1400, .7], [1100, .6], [850, .5]]) { const u = await blobURL(await shrink(blob, mx, q)); if (u.length < 700000) return u; }
+  return null;
+}
+function hydrateImgs(root) {
+  for (const el of root.querySelectorAll('img[data-img]')) {
+    const id = el.dataset.img; if (S.imgCache[id]) { el.src = S.imgCache[id]; continue; }
+    S.store.getImg(S.tripId, id).then(d => { if (typeof d === 'string' && d.startsWith('data:image/')) { S.imgCache[id] = d; el.src = d; } }).catch(() => { });
+  }
+}
+
+/* ================= data store (Firebase) ================= */
+async function firebaseStore(cfg) {
+  const B = 'https://www.gstatic.com/firebasejs/10.12.2/';
+  const [{ initializeApp }, A, F] = await Promise.all([import(B + 'firebase-app.js'), import(B + 'firebase-auth.js'), import(B + 'firebase-firestore.js')]);
+  const app = initializeApp(cfg); const auth = A.getAuth(app);
+  const user = await new Promise((res, rej) => { const un = A.onAuthStateChanged(auth, u => { if (u) { un(); res(u); } }); A.signInAnonymously(auth).catch(e => { if (!auth.currentUser) rej(e); }); });
+  let db; try { db = F.initializeFirestore(app, { localCache: F.persistentLocalCache({ tabManager: F.persistentMultipleTabManager() }) }); } catch (e) { db = F.getFirestore(app); }
+  const { doc, collection, onSnapshot, setDoc, getDoc, getDocFromServer, deleteDoc, updateDoc } = F;
+  const bg = p => { p.catch(e => { console.error(e); toast(e?.code === 'permission-denied' ? 'Not allowed. Only approved people can change this trip.' : 'Couldn’t save. It will retry when you have signal.'); }); };
+  const T = id => doc(db, 'trips', id);
+  return {
+    uid: user.uid,
+    newId: () => doc(collection(db, 'trips')).id,
+    isCreator: async () => { try { return (await getDocFromServer(doc(db, 'creators', user.uid))).exists(); } catch (e) { return false; } },
+    becomeCreator: code => setDoc(doc(db, 'creators', user.uid), { code, at: Date.now() }),
+    async createTrip(id, trip, pw, info) { await setDoc(T(id), trip); await setDoc(doc(db, 'trips', id, 'private', 'join'), { pw }); await setDoc(doc(db, 'trips', id, 'public', 'info'), info); },
+    subTrip: (id, cb, err) => onSnapshot(T(id), s => cb(s.exists() ? { ...s.data(), id } : null), err),
+    subItems: (id, cb, err) => onSnapshot(collection(db, 'trips', id, 'items'), s => cb(s.docs.map(d => ({ ...d.data(), id: d.id }))), err),
+    subRequests: (id, cb) => onSnapshot(collection(db, 'trips', id, 'requests'), s => cb(s.docs.map(d => ({ ...d.data(), uid: d.id }))), () => cb([])),
+    subMyRequest: (id, cb) => onSnapshot(doc(db, 'trips', id, 'requests', user.uid), s => cb(s.exists() ? s.data() : null), () => cb(null)),
+    getInfo: async id => { try { const s = await getDocFromServer(doc(db, 'trips', id, 'public', 'info')); return s.exists() ? s.data() : null; } catch (e) { return null; } },
+    async requestJoin(id, name, pw) { const r = doc(db, 'trips', id, 'requests', user.uid); await deleteDoc(r).catch(() => { }); await setDoc(r, { name, pw, at: Date.now(), status: 'pending' }); },
+    cancelRequest: id => deleteDoc(doc(db, 'trips', id, 'requests', user.uid)).catch(() => { }),
+    setRequest: (id, u, status) => bg(updateDoc(doc(db, 'trips', id, 'requests', u), { status })),
+    delRequest: (id, u) => bg(deleteDoc(doc(db, 'trips', id, 'requests', u))),
+    getPw: async id => { const s = await getDoc(doc(db, 'trips', id, 'private', 'join')); return s.exists() ? s.data().pw : ''; },
+    setPw: (id, pw) => bg(setDoc(doc(db, 'trips', id, 'private', 'join'), { pw })),
+    setInfo: (id, info) => bg(setDoc(doc(db, 'trips', id, 'public', 'info'), info)),
+    updTrip: (id, d) => bg(updateDoc(T(id), d)),
+    async deleteTrip(id, items, reqs) {
+      for (const i of items) { await deleteDoc(doc(db, 'trips', id, 'items', i.id)).catch(() => { }); if (i.img) await deleteDoc(doc(db, 'trips', id, 'imgs', i.img)).catch(() => { }); }
+      for (const r of reqs) await deleteDoc(doc(db, 'trips', id, 'requests', r.uid)).catch(() => { });
+      await deleteDoc(doc(db, 'trips', id, 'private', 'join')).catch(() => { }); await deleteDoc(doc(db, 'trips', id, 'public', 'info')).catch(() => { });
+      await deleteDoc(T(id));
+    },
+    setItem: (tid, id, d) => { const r = id ? doc(db, 'trips', tid, 'items', id) : doc(collection(db, 'trips', tid, 'items')); bg(setDoc(r, d)); return r.id; },
+    updItem: (tid, id, d) => bg(updateDoc(doc(db, 'trips', tid, 'items', id), d)),
+    delItem: (tid, id) => bg(deleteDoc(doc(db, 'trips', tid, 'items', id))),
+    putImg: (tid, d) => { const r = doc(collection(db, 'trips', tid, 'imgs')); bg(setDoc(r, { d })); return r.id; },
+    getImg: async (tid, id) => { const s = await getDoc(doc(db, 'trips', tid, 'imgs', id)); return s.exists() ? s.data().d : null; },
+    delImg: (tid, id) => bg(deleteDoc(doc(db, 'trips', tid, 'imgs', id)))
+  };
+}
+
+/* ================= opening trips ================= */
+function stopTrip() { S.unsub.forEach(u => u()); S.unsub = []; }
+function openTrip(id) {
+  stopTrip(); S.tripId = id; S.trip = null; S.items = []; S.itemsLoaded = false; S.requests = []; S.edit = null; S.pw = null;
+  if (!id) { S.view = 'home'; render(); return; }
+  S.view = 'trip'; ls.set('tt-last', id);
+  let reqSub = null;
+  S.unsub.push(S.store.subTrip(id, t => {
+    if (!t || !(t.memberUids || []).includes(S.uid)) { stopTrip(); upsertTrip({ id, state: 'removed' }); S.view = 'home'; S.tripId = null; render(); toast('You no longer have access to that trip.'); return; }
+    S.trip = t; upsertTrip({ id, name: t.name, start: t.start, end: t.end, state: 'member' });
+    if (t.owner === S.uid && !reqSub) { reqSub = S.store.subRequests(id, r => { S.requests = r.filter(x => x.status === 'pending'); render(true); }); S.unsub.push(reqSub); }
+    render(true);
+  }, () => { stopTrip(); upsertTrip({ id, state: 'removed' }); S.view = 'home'; S.tripId = null; render(); toast('You no longer have access to that trip.'); }));
+  S.unsub.push(S.store.subItems(id, its => { S.items = its; S.itemsLoaded = true; render(true); }, () => { S.itemsLoaded = true; render(true); }));
+  render(); scrollTo(0, 0);
+}
+function watchPending() {
+  for (const t of S.trips.filter(x => x.state === 'pending')) {
+    if (S.reqSubs[t.id]) continue;
+    S.reqSubs[t.id] = S.store.subMyRequest(t.id, r => {
+      if (r?.status === 'approved') { S.reqSubs[t.id]?.(); delete S.reqSubs[t.id]; upsertTrip({ id: t.id, state: 'member' }); toast(`You’re in: ${t.name || 'trip'} approved`); if (S.view === 'home') openTrip(t.id); }
+      else if (r?.status === 'declined') { upsertTrip({ id: t.id, state: 'declined' }); if (S.view === 'home') render(); }
+    });
+  }
+}
+function inviteLink(id) { return location.origin + location.pathname.replace(/index\.html$/, '') + '?join=' + id; }
+
+/* ================= render ================= */
+const ICONS = {
+  overview: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+  statement: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6M9 16h3"/>',
+  log: '<circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/>',
+  owes: '<path d="M7 7h11l-3-3M17 17H6l3 3"/>',
+  trip: '<circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6M16 4.5a3 3 0 0 1 0 6M18 14c1.9.7 3 2.6 3 6"/>'
+};
+const TABS = [['overview', 'Overview'], ['statement', 'Statement'], ['log', 'Log'], ['owes', 'Owes'], ['trip', 'People']];
+function setTab(t) { if (S.tab === 'log' && t !== 'log') S.edit = null; S.tab = t; ls.set('tt-tab', t); render(); scrollTo(0, 0); }
+function render(fromData) {
+  const inTrip = S.ready && S.view === 'trip';
+  document.body.classList.toggle('hasnav', inTrip);
+  $('#nav').innerHTML = inTrip ? TABS.map(([k, l]) => `<button class="${k === S.tab ? 'on' : ''}" data-tab="${k}" aria-current="${k === S.tab ? 'page' : 'false'}"><svg viewBox="0 0 24 24">${ICONS[k]}</svg>${l}${k === 'trip' && S.requests.length ? `<i class="badge">${S.requests.length}</i>` : ''}</button>`).join('') : '';
+  $('#top').innerHTML = header();
+  if (fromData && S.view === 'trip' && S.tab === 'log' && $('#f')) return; // keep a half-filled form
+  if (fromData && S.view === 'wizard') return;
+  const main = $('#main'); let h;
+  if (!S.ready) h = statusView();
+  else if (S.view === 'wizard') h = '';
+  else if (S.view === 'home' || !S.tripId) h = homeView();
+  else if (!S.trip) h = `<p class="muted" style="margin-top:20px">Loading trip…</p>`;
+  else h = S.tab === 'overview' ? overviewView() : S.tab === 'statement' ? statementView() : S.tab === 'log' ? '' : S.tab === 'owes' ? owesView() : peopleView();
+  main.innerHTML = `<div class="pad">${h}</div>`;
+  if (S.ready && S.view === 'wizard') mountWizard(main.firstElementChild);
+  if (S.ready && S.view === 'trip' && S.trip && S.tab === 'log') mountLog(main.firstElementChild);
+  if (S.view === 'trip' && S.tab === 'statement' && S.trip) wireStatement();
+  hydrateImgs(main);
+}
+function header() {
+  const t = S.trip;
+  if (S.view === 'wizard') return `<div class="pad"><h1>New trip</h1><p>Step ${S.wiz.step} of 5 · ${['Name and dates', 'Countries and currencies', 'Who’s going', 'Flights', 'Hotels'][S.wiz.step - 1]}</p><div class="steps">${[1, 2, 3, 4, 5].map(i => `<i class="${i <= S.wiz.step ? 'on' : ''}"></i>`).join('')}</div></div>`;
+  if (S.view !== 'trip' || !t) return `<div class="pad"><h1>Trip Tab</h1><p>Shared trip spending, flights and hotels in one place.</p></div>`;
+  const me = myId();
+  return `<div class="pad"><div class="hrow"><div><button class="back" data-act="home">‹ All trips</button><h1>${esc(t.name)}</h1><p>${esc(drange(t.start, t.end))} · ${active().length} of ${t.pax} people${me ? ' · you are ' + esc(nameOf(me)) : ''}</p></div></div></div>`;
+}
+function statusView() {
+  if (S.configMissing) return `<h2>Almost ready</h2><p>This copy of Trip Tab isn’t connected to a database yet. Add your Firebase settings to <b>config.js</b>.</p>`;
+  if (S.failed) return `<h2>Can’t connect</h2><p class="muted">${esc(S.failed)}</p><button class="btn primary" onclick="location.reload()">Try again</button>`;
+  return `<p class="muted" style="margin-top:20px">Connecting…</p>`;
+}
+
+/* ---------- Home: pick, create or join ---------- */
+function homeView() {
+  const list = [...S.trips].sort((a, b) => (b.start || '').localeCompare(a.start || ''));
+  const card = t => {
+    if (t.state === 'member') return `<button class="trip on" data-act="pick" data-id="${esc(t.id)}"><b>${esc(t.name || 'Trip')}</b><span class="muted small">${esc(drange(t.start, t.end)) || 'No dates'}</span></button>`;
+    const msg = t.state === 'pending' ? 'Waiting for the trip creator to approve you' : t.state === 'declined' ? 'Your request was declined' : 'You were removed from this trip';
+    return `<div class="trip"><b>${esc(t.name || 'Trip')}</b><span class="muted small">${msg}</span><div class="actions"><button class="linkbtn" data-act="forget" data-id="${esc(t.id)}">${t.state === 'pending' ? 'Cancel request' : 'Remove from list'}</button></div></div>`;
+  };
+  return `<h2>Your trips</h2><div class="trips">${list.map(card).join('') || '<div class="empty">No trips yet. Create one, or join with the link and password from the trip creator.</div>'}</div>
+  <div class="row" style="margin-top:14px"><button class="btn red" data-act="create">Create a trip</button><button class="btn" data-act="join">Join a trip</button></div>
+  <h2>Install on your phone</h2><p class="small muted">iPhone: open this page in Safari → Share → Add to Home Screen. Android: Chrome menu (⋮) → Install app. Open the app from your home screen before joining a trip, so you stay signed in to it.</p>`;
+}
+function joinSheet(code) {
+  openSheet(`<form class="form" id="jf"><h2>Join a trip</h2><p class="muted small" style="margin:0" id="jinfo">Ask the trip creator for the link (or code) and the trip password.</p>
+  <label>Trip link or code<input name="code" autocomplete="off" value="${esc(code || '')}"></label>
+  <label>Your name<input name="name" maxlength="40" autocomplete="name"></label>
+  <label>Trip password<input name="pw" autocomplete="off"></label>
+  <p class="err" id="jerr"></p><div class="actions"><span class="sp"></span><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary" id="jgo">Ask to join</button></div></form>`, sh => {
+    const f = sh.querySelector('#jf'); const idOf = v => (String(v).match(/(?:join=)?([A-Za-z0-9]{16,40})/) || [])[1];
+    const info = async () => { const id = idOf(f.elements.code.value); if (!id) return; const i = await S.store.getInfo(id); if (i) sh.querySelector('#jinfo').textContent = `Joining “${i.name}”${i.ownerName ? ', created by ' + i.ownerName : ''}.`; };
+    f.elements.code.onchange = info; if (code) info();
+    f.onsubmit = async e => {
+      e.preventDefault(); const err = sh.querySelector('#jerr'); err.textContent = '';
+      const id = idOf(f.elements.code.value), name = f.elements.name.value.trim(), pw = f.elements.pw.value.trim();
+      if (!id) { err.textContent = 'Paste the trip link or code.'; return; } if (!name) { err.textContent = 'Add your name so the creator knows who you are.'; return; } if (!pw) { err.textContent = 'Enter the trip password.'; return; }
+      if (S.trips.some(t => t.id === id && t.state === 'member')) { closeSheet(); openTrip(id); return; }
+      const b = sh.querySelector('#jgo'); b.disabled = true; b.textContent = 'Sending…';
+      try {
+        const i = await S.store.getInfo(id); await S.store.requestJoin(id, name, pw);
+        upsertTrip({ id, name: i?.name || 'Trip', state: 'pending' }); watchPending(); closeSheet(); render(); toast('Request sent. You’ll get in once the creator approves.');
+      } catch (x) { b.disabled = false; b.textContent = 'Ask to join'; err.textContent = x?.code === 'permission-denied' ? 'Wrong password, or that trip doesn’t exist.' : 'Couldn’t send. Check your signal and try again.'; }
+    };
+  });
+}
+
+/* ---------- Create-trip wizard ---------- */
+function startWizard() { S.wiz = { step: 1, name: '', start: '', end: '', countries: [], rates: {}, rateNote: '', pax: 4, myName: '', pw: Math.random().toString(36).slice(2, 8), bookings: [], q: '' }; S.view = 'wizard'; render(); scrollTo(0, 0); }
+function wizCurs() { return [...new Set(S.wiz.countries.map(c => COUNTRIES.find(x => x.c === c)?.cur).filter(Boolean))].filter(c => c !== 'SGD'); }
+function mountWizard(root) {
+  const w = S.wiz; let body = '';
+  if (w.step === 1) body = `<div class="form"><label>Trip name<input name="name" value="${esc(w.name)}" placeholder="Anything you like, e.g. Chiikawa Xmas & Jeju NY" maxlength="60"></label>
+    <div class="row"><label>Start<input type="date" name="start" value="${esc(w.start)}"></label><label>End<input type="date" name="end" value="${esc(w.end)}"></label></div></div>`;
+  if (w.step === 2) body = `<p class="muted small">Pick every country on the trip. Their currencies are added with today’s rate, which you can change.</p>
+    <input id="cq" type="search" placeholder="Search countries" value="${esc(w.q)}" style="margin-top:6px"><div class="chipgrid" id="cgrid"></div>
+    <h2>Currencies</h2><div id="crates" class="form"></div><p class="small muted" id="cnote">${esc(w.rateNote)}</p>`;
+  if (w.step === 3) body = `<div class="form"><label>How many people (including you)</label><div class="stepper"><button type="button" class="x" data-d="-1" aria-label="Fewer">−</button><b id="paxn">${w.pax}</b><button type="button" class="x" data-d="1" aria-label="More">+</button></div>
+    <p class="muted small" style="margin:0">Only this many people can be in the trip. You can change it later.</p>
+    <label>Your name<input name="myName" value="${esc(w.myName)}" maxlength="40" autocomplete="name"></label>
+    <label>Trip password<input name="pw" value="${esc(w.pw)}" maxlength="30" autocomplete="off"></label>
+    <p class="muted small" style="margin:0">Friends need the link <b>and</b> this password to ask to join, and you approve each person. Send the password separately from the link.</p></div>`;
+  if (w.step === 4 || w.step === 5) {
+    const kind = w.step === 4 ? 'flight' : 'stay'; const list = w.bookings.map((b, i) => ({ b, i })).filter(x => x.b.cat === kind);
+    body = `<p class="muted small">${kind === 'flight' ? 'Add a screenshot of your booking (trip.com, airline app or email) and the flights are read on your phone, or type them in. Check terminals and times after reading.' : 'Add a screenshot of each hotel booking, or type it in.'} You can skip this and add them later.</p>
+    <div class="scan"><label class="btn red">Read screenshot<input type="file" id="wocr" accept="image/*" hidden></label><button type="button" class="btn" id="wadd">Type it in</button></div><p class="status" id="wstat" style="margin-top:8px"></p>
+    <div class="bk" style="margin-top:10px">${list.map(({ b, i }) => bookingCard(b, `data-wi="${i}"`)).join('') || `<div class="empty">No ${kind === 'flight' ? 'flights' : 'hotels'} added yet.</div>`}</div>`;
+  }
+  root.innerHTML = body + `<p class="err" id="werr"></p><div class="wfoot"><button class="btn" id="wback">${w.step === 1 ? 'Cancel' : 'Back'}</button><button class="btn primary" id="wnext">${w.step === 5 ? 'Create trip' : 'Next'}</button></div>`;
+  const q = s => root.querySelector(s); const err = m => { q('#werr').textContent = m; };
+  const keep = () => { for (const el of root.querySelectorAll('input[name]')) if (el.name in w) w[el.name] = el.value; };
+  if (w.step === 2) {
+    const grid = () => {
+      const s = w.q.trim().toLowerCase(); const list = COUNTRIES.filter(c => !s || c.n.toLowerCase().includes(s) || c.cur.toLowerCase() === s);
+      q('#cgrid').innerHTML = list.map(c => `<button type="button" class="${w.countries.includes(c.c) ? 'on' : ''}" data-c="${c.c}">${esc(c.n)} <span>${c.cur}</span></button>`).join('') || '<p class="muted small">No match.</p>';
+    };
+    const rates = () => { const cs = wizCurs(); q('#crates').innerHTML = cs.map(c => `<div class="crow"><b>${c}</b><span>1 SGD =</span><input data-r="${c}" inputmode="decimal" value="${esc(w.rates[c] ?? '')}" placeholder="rate" aria-label="${c} rate"><span></span></div>`).join('') || '<p class="muted small" style="margin:0">Pick a country above.</p>'; };
+    const refresh = async () => {
+      const need = wizCurs().filter(c => !(w.rates[c] > 0)); if (!need.length) return; q('#cnote').textContent = 'Getting today’s rates…';
+      const r = await fetchRates(need); if (S.wiz !== w || w.step !== 2) return;
+      if (r) { Object.assign(w.rates, r.rates); w.rateNote = r.note + ' Change them to match your card or money changer.'; } else w.rateNote = 'Couldn’t get today’s rates. Type them in (how many of each currency you get for 1 SGD).';
+      q('#cnote').textContent = w.rateNote; rates();
+    };
+    q('#cq').oninput = e => { w.q = e.target.value; grid(); };
+    q('#cgrid').onclick = e => { const b = e.target.closest('[data-c]'); if (!b) return; const c = b.dataset.c; w.countries = w.countries.includes(c) ? w.countries.filter(x => x !== c) : [...w.countries, c]; grid(); rates(); refresh(); };
+    q('#crates').oninput = e => { const r = e.target.dataset.r; if (r) w.rates[r] = num(e.target.value); };
+    grid(); rates(); refresh();
+  }
+  if (w.step === 3) root.querySelector('.stepper').onclick = e => { const b = e.target.closest('[data-d]'); if (!b) return; w.pax = Math.max(1, Math.min(50, w.pax + +b.dataset.d)); q('#paxn').textContent = w.pax; };
+  if (w.step === 4 || w.step === 5) {
+    const kind = w.step === 4 ? 'flight' : 'stay';
+    q('#wadd').onclick = () => bookingSheet(kind, {}, null, d => { w.bookings.push(d); render(); });
+    root.querySelector('.bk').onclick = e => { const c = e.target.closest('[data-wi]'); if (!c) return; const i = +c.dataset.wi; bookingSheet(kind, w.bookings[i], w.bookings[i].blob, d => { w.bookings[i] = d; render(); }, () => { w.bookings.splice(i, 1); render(); }); };
+    q('#wocr').onchange = async e => {
+      const fl = e.target.files[0]; e.target.value = ''; if (!fl) return;
+      const got = await scanBooking(kind, fl, q('#wstat'), wizCurs()); if (S.wiz !== w) return;
+      for (const d of got) w.bookings.push(d); if (got.length) render();
+    };
+  }
+  q('#wback').onclick = () => { keep(); if (w.step === 1) { S.wiz = null; S.view = 'home'; render(); } else { w.step--; render(); scrollTo(0, 0); } };
+  q('#wnext').onclick = async () => {
+    keep();
+    if (w.step === 1) { if (!w.name.trim()) return err('Give the trip a name.'); if (w.start && w.end && w.end < w.start) return err('The end date is before the start date.'); }
+    if (w.step === 2) { for (const c of wizCurs()) if (!(w.rates[c] > 0)) return err(`Add a rate for ${c}: how many ${c} for 1 SGD.`); }
+    if (w.step === 3) { if (!w.myName.trim()) return err('Add your name.'); if (w.pw.trim().length < 4) return err('Use a password of at least 4 characters.'); }
+    if (w.step < 5) { w.step++; render(); scrollTo(0, 0); return; }
+    const btn = q('#wnext'); btn.disabled = true; btn.textContent = 'Creating…';
+    try { await createTrip(w); } catch (x) { console.error(x); btn.disabled = false; btn.textContent = 'Create trip'; err('Couldn’t create the trip. You need signal for this step. Try again.'); }
+  };
+}
+async function createTrip(w) {
+  const id = S.store.newId(); const me = { id: 'p' + uid(), name: w.myName.trim(), uid: S.uid };
+  const rates = {}; for (const c of wizCurs()) rates[c] = w.rates[c];
+  const trip = { name: w.name.trim(), start: w.start || '', end: w.end || '', countries: w.countries, rates, pax: w.pax, owner: S.uid, memberUids: [S.uid], members: [me], at: Date.now() };
+  await S.store.createTrip(id, trip, w.pw.trim(), { name: trip.name, ownerName: me.name });
+  for (const b of w.bookings) {
+    const { blob, ...d } = b; let img = null; if (blob) { const u = await imageForStore(blob); if (u) img = S.store.putImg(id, u); }
+    S.store.setItem(id, null, { ...d, img, by: me.id, at: Date.now() });
+  }
+  upsertTrip({ id, name: trip.name, start: trip.start, end: trip.end, state: 'member' });
+  S.wiz = null; S.tab = 'trip'; ls.set('tt-tab', 'trip'); openTrip(id); toast('Trip created. Now invite your group.');
+}
+
+/* ---------- bookings: cards, forms, scanning, detail sheets ---------- */
+function flightHead(b) { const d = b.details || {}; return [d.airline, d.flightNo].filter(Boolean).join(' ') || b.title || 'Flight'; }
+function bookingCard(b, attrs) {
+  const d = b.details || {};
+  if (b.cat === 'flight') return `<button class="bkc" style="--c:${CATS.flight.c}" ${attrs}><div class="t">${esc(flightHead(b))}</div>
+    <div class="leg">${legRow(hm(d.depart), [d.from, d.fromTerminal].filter(Boolean).join(' '), dshort(d.depart || b.date))}${legRow(hm(d.arrive), [d.to, d.toTerminal].filter(Boolean).join(' '), dshort(d.arrive))}</div>
+    <div class="chips2">${d.ref ? `<span>Booking ${esc(d.ref)}</span>` : ''}${d.gate ? `<span>Gate ${esc(d.gate)}</span>` : ''}<span class="${d.seatDone ? 'ok' : ''}">${d.seatDone ? 'Seat picked' : 'Seat not picked'}</span><span class="${d.checkinDone ? 'ok' : ''}">${d.checkinDone ? 'Checked in' : 'Not checked in'}</span></div></button>`;
+  if (b.cat === 'stay') { const n = nights(d.checkIn, d.checkOut); return `<button class="bkc" style="--c:${CATS.stay.c}" ${attrs}><div class="t">${esc(b.title || 'Hotel')}</div><div class="nightband"><b>${esc(dshort(d.checkIn) || 'Dates TBC')}${d.checkOut ? ' → ' + esc(dshort(d.checkOut)) : ''}</b>${n ? `<span class="muted">${n} night${n > 1 ? 's' : ''}</span>` : ''}</div><div class="sub">${[d.address, d.ref ? 'Reservation ' + d.ref : ''].filter(Boolean).map(esc).join(' · ')}</div></button>`; }
+  return `<button class="bkc" style="--c:${CATS.transport.c}" ${attrs}><div class="t">${esc(b.title)}</div><div class="sub">${esc([d.from && d.to ? d.from + ' → ' + d.to : '', d.depart ? dshort(d.depart) + ' ' + hm(d.depart) : ''].filter(Boolean).join(' · '))}</div></button>`;
+}
+function legRow(time, place, date) { return `<span class="tm">${esc(time || '--:--')}</span><span class="pl">${esc(place || '')}</span><span class="dt">${esc(date)}</span>`; }
+function bookingFromFlight(f) { return { cat: 'flight', title: [f.flightNo, f.from && f.to ? f.from + ' → ' + f.to : ''].filter(Boolean).join(' '), date: (f.depart || '').slice(0, 10), time: hm(f.depart), amount: null, cur: 'SGD', rate: null, paidBy: '', split: { mode: 'none', ids: [], custom: {} }, details: Object.fromEntries(Object.entries(f).filter(([, v]) => v)), notes: '' }; }
+function bookingFromHotel(h) { return { cat: 'stay', title: h.title || 'Hotel', date: h.checkIn || '', time: '', amount: null, cur: 'SGD', rate: null, paidBy: '', split: { mode: 'none', ids: [], custom: {} }, details: Object.fromEntries(Object.entries({ checkIn: h.checkIn, checkOut: h.checkOut, address: h.address, ref: h.ref }).filter(([, v]) => v)), notes: '' }; }
+async function scanBooking(kind, file, st, curs) {
+  const blob = await shrink(file, 2000, .88); st.className = 'status busy'; st.textContent = 'Reading the screenshot on your phone… (first time downloads the reader)';
+  try {
+    const text = await readImage(blob, ocrLang(curs || []), p => { st.textContent = `Reading… ${p}%`; });
+    if (kind === 'flight') {
+      const legs = parseFlights(text).filter(l => l.flightNo);
+      st.className = 'status'; st.textContent = legs.length ? `Found ${legs.length} flight${legs.length > 1 ? 's' : ''}. Tap each to check the times and terminals.` : 'Couldn’t find flights in that. Try a clearer screenshot or type them in.';
+      return legs.map(l => ({ ...bookingFromFlight(l), blob }));
+    }
+    const h = parseHotel(text); st.className = 'status';
+    st.textContent = h.title || h.checkIn ? 'Read the booking. Tap it to check the details.' : 'Couldn’t read much from that. Tap the new hotel to fill it in.';
+    return [{ ...bookingFromHotel(h), blob }];
+  } catch (x) { st.className = 'status'; st.textContent = 'Couldn’t read the screenshot here (needs signal the first time). Please type it in.'; return []; }
+}
+function bookingSheet(kind, b, blob, onSave, onDelete) {
+  b = JSON.parse(JSON.stringify({ ...(b || {}), blob: undefined })); const d = b.details || {}; let img = blob || null;
+  const fields = DETAILS[kind];
+  openSheet(`<form class="form" id="bf" novalidate><h2>${kind === 'flight' ? 'Flight' : kind === 'stay' ? 'Hotel' : 'Transport'}</h2>
+  ${kind !== 'flight' ? `<label>${kind === 'stay' ? 'Hotel name' : 'What'}<input name="title" value="${esc(b.title || '')}"></label>` : ''}
+  <div class="row">${fields.map(([k, l, ty]) => `<label>${l}<input data-d="${k}" type="${ty || 'text'}" value="${esc(ty === 'datetime-local' ? String(d[k] || '').slice(0, 16) : d[k] || '')}" ${k === 'from' || k === 'to' ? 'maxlength="40" style="text-transform:uppercase"' : ''}></label>`).join('')}</div>
+  <label>Notes<textarea name="notes" rows="2">${esc(b.notes || '')}</textarea></label>${img ? `<img class="full" alt="Screenshot" src="${URL.createObjectURL(img)}">` : ''}
+  <p class="err" id="berr"></p><div class="actions">${onDelete ? '<button type="button" class="btn danger" id="bdel">Remove</button>' : ''}<span class="sp"></span><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary">Save</button></div></form>`, sh => {
+    const del = sh.querySelector('#bdel'); if (del) del.onclick = () => { closeSheet(); onDelete(); };
+    sh.querySelector('#bf').onsubmit = e => {
+      e.preventDefault(); const det = {}; for (const x of sh.querySelectorAll('[data-d]')) { let v = x.value.trim(); if (x.dataset.d === 'from' || x.dataset.d === 'to') v = v.toUpperCase(); if (v) det[x.dataset.d] = v; }
+      for (const k of ['seatDone', 'checkinDone']) if (d[k]) det[k] = d[k];
+      const title = kind === 'flight' ? [det.flightNo, det.from && det.to ? det.from + ' → ' + det.to : ''].filter(Boolean).join(' ') : (sh.querySelector('[name=title]').value.trim());
+      if (!title) { sh.querySelector('#berr').textContent = kind === 'flight' ? 'Add at least the flight number.' : 'Add a name.'; return; }
+      const date = kind === 'stay' ? det.checkIn || '' : (det.depart || '').slice(0, 10);
+      closeSheet(); onSave({ cat: kind, amount: null, cur: 'SGD', rate: null, paidBy: '', split: { mode: 'none', ids: [], custom: {} }, ...b, title, date, time: kind === 'stay' ? '' : hm(det.depart), details: det, notes: sh.querySelector('[name=notes]').value.trim(), blob: img || undefined });
+    };
+  });
+}
+// in a trip: add bookings from a screenshot, review, save
+async function addBookingsInTrip(kind, file) {
+  const st = { className: '', textContent: '' }; toast('Reading the screenshot…');
+  const got = await scanBooking(kind, file, st, curList()); toast(st.textContent);
+  if (!got.length) { bookingSheet(kind, {}, null, d => saveBooking(d)); return; }
+  const review = () => openSheet(`<div class="form"><h2>Check ${got.length > 1 ? 'these' : 'this'}</h2><p class="muted small" style="margin:0">Read from your screenshot. Tap to fix anything, then add.</p><div class="bk" id="rv">${got.map((b, i) => bookingCard(b, `data-ri="${i}"`)).join('')}</div>
+    <div class="actions"><span class="sp"></span><button class="btn" data-act="close">Cancel</button><button class="btn primary" id="radd">Add ${got.length > 1 ? 'all' : ''}</button></div></div>`, sh => {
+    sh.querySelector('#rv').onclick = e => { const c = e.target.closest('[data-ri]'); if (!c) return; const i = +c.dataset.ri; bookingSheet(kind, got[i], got[i].blob, d => { got[i] = d; review(); }, () => { got.splice(i, 1); if (got.length) review(); }); };
+    sh.querySelector('#radd').onclick = async () => { closeSheet(); for (const b of got) await saveBooking(b); toast(`Added ${got.length} ${kind === 'flight' ? 'flight' : 'hotel'}${got.length > 1 ? 's' : ''}`); };
+  });
+  review();
+}
+async function saveBooking(b, id) {
+  const { blob, ...d } = b; let img = d.img || null;
+  if (blob) { const u = await imageForStore(blob); if (u) img = S.store.putImg(S.tripId, u); }
+  return S.store.setItem(S.tripId, id || null, { ...d, img, by: myId(), at: d.at || Date.now(), upd: Date.now() });
+}
+function utcMs(local, code) { if (!local || local.length < 16) return null; const off = AIRPORT_UTC[String(code || '').toUpperCase()]; const t = Date.parse(local.slice(0, 16) + ':00Z'); if (isNaN(t)) return null; return off == null ? Date.parse(local.slice(0, 16)) : t - off * 36e5; }
+function flightSheet(it) {
+  const d = it.details || {}; const fno = (d.flightNo || '').replace(/\s/g, '');
+  const ap = (code, name, term, time) => `<div class="ap"><span class="tm">${esc(hm(time) || '--:--')}</span><div><b>${esc(code || '—')}${term ? ' · ' + esc(term.startsWith('T') ? 'Terminal ' + term.slice(1) : term) : ''}</b><div class="muted small">${esc(name || '')}${time ? ' · ' + esc(dlong(time.slice(0, 10))) : ''}</div></div></div>`;
+  const rows = [['Booking / reservation no.', d.ref], ['Airline booking code (PNR)', d.pnr], ['Seats', d.seats], ['Cabin', d.cabin], ['Gate', d.gate]].filter(r => r[1]);
+  const cost = Number(it.amount) > 0 ? fmt(Number(it.amount), it.cur) : '';
+  openSheet(`<div class="form"><h2>${esc(flightHead(it))}</h2>
+    ${ap(d.from, d.fromName, d.fromTerminal, d.depart)}${ap(d.to, d.toName, d.toTerminal, d.arrive)}
+    <dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}${cost ? `<dt>Cost</dt><dd>${cost}</dd>` : ''}</dl>
+    <label class="gate">Gate (fill in once it’s announced)<input id="gate" value="${esc(d.gate || '')}" maxlength="8"></label>
+    <div class="checks"><label><input type="checkbox" id="seat" ${d.seatDone ? 'checked' : ''}> Seat picked</label><label><input type="checkbox" id="chk" ${d.checkinDone ? 'checked' : ''}> Checked in online</label></div>
+    <p class="small muted" style="margin:0">Online check-in usually opens 24–48 hours before departure. Gates are usually announced a few hours before.</p>
+    <div class="row">${fno ? `<a class="btn" href="https://www.flightradar24.com/data/flights/${encodeURIComponent(fno.toLowerCase())}" target="_blank" rel="noopener">Live status & gate</a><a class="btn" href="https://www.google.com/search?q=${encodeURIComponent((d.airline || '') + ' ' + fno + ' online check in')}" target="_blank" rel="noopener">Find online check-in</a>` : ''}</div>
+    <div class="row"><button class="btn" id="ics">Add to calendar</button><button class="btn" id="fedit">Edit or add cost</button></div>
+    ${it.img ? `<img class="full" alt="Booking screenshot" data-img="${esc(it.img)}">` : ''}
+    <div class="actions"><span class="sp"></span><button class="btn primary" data-act="close">Done</button></div></div>`, sh => {
+    const save = p => { S.store.updItem(S.tripId, it.id, { details: { ...d, ...p } }); Object.assign(d, p); };
+    sh.querySelector('#seat').onchange = e => save({ seatDone: e.target.checked });
+    sh.querySelector('#chk').onchange = e => save({ checkinDone: e.target.checked });
+    sh.querySelector('#gate').onchange = e => save({ gate: e.target.value.trim() });
+    sh.querySelector('#ics').onclick = () => downloadICS(it);
+    sh.querySelector('#fedit').onclick = () => { closeSheet(); editItem(it); };
+  });
+}
+function hotelSheet(it) {
+  const d = it.details || {}; const n = nights(d.checkIn, d.checkOut);
+  const rows = [['Check-in', d.checkIn ? dlong(d.checkIn) : ''], ['Check-out', d.checkOut ? dlong(d.checkOut) : ''], ['Nights', n || ''], ['Address', d.address], ['Reservation no.', d.ref], ['Room', d.room], ['Phone', d.phone], ['Cost', Number(it.amount) > 0 ? fmt(Number(it.amount), it.cur) : ''], ['Notes', it.notes]].filter(r => r[1]);
+  const q = encodeURIComponent([it.title, d.address].filter(Boolean).join(' '));
+  openSheet(`<div class="form"><h2>${esc(it.title)}</h2><dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+    <div class="row"><a class="btn" href="https://www.google.com/maps/search/?api=1&query=${q}" target="_blank" rel="noopener">Open in Maps</a><button class="btn" id="hedit">Edit or add cost</button></div>
+    ${it.img ? `<img class="full" alt="Booking screenshot" data-img="${esc(it.img)}">` : ''}
+    <div class="actions"><span class="sp"></span><button class="btn primary" data-act="close">Done</button></div></div>`, sh => { sh.querySelector('#hedit').onclick = () => { closeSheet(); editItem(it); }; });
+}
+function downloadICS(it) {
+  const d = it.details || {}; const s = utcMs(d.depart, d.from); if (s == null) { toast('Add the departure time first.'); return; }
+  const e = utcMs(d.arrive, d.to) || s + 2 * 36e5; const z = ms => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  const txt = v => String(v || '').replace(/[\\;,]/g, m => '\\' + m).replace(/\n/g, '\\n');
+  const name = flightHead(it);
+  const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Trip Tab//EN', 'BEGIN:VEVENT', 'UID:' + it.id + '@triptab', 'DTSTAMP:' + z(Date.now()), 'DTSTART:' + z(s), 'DTEND:' + z(e),
+    'SUMMARY:' + txt(`${name} ${d.from || ''}→${d.to || ''}`), 'LOCATION:' + txt([d.fromName || d.from, d.fromTerminal].filter(Boolean).join(' ')),
+    'DESCRIPTION:' + txt([d.ref && 'Booking ' + d.ref, d.pnr && 'PNR ' + d.pnr, d.seats && 'Seats ' + d.seats].filter(Boolean).join('\n')),
+    'BEGIN:VALARM', 'TRIGGER:-PT24H', 'ACTION:DISPLAY', 'DESCRIPTION:' + txt(`Online check-in for ${name} should be open. Check in and pick seats.`), 'END:VALARM',
+    'BEGIN:VALARM', 'TRIGGER:-PT3H', 'ACTION:DISPLAY', 'DESCRIPTION:' + txt(`Head to the airport for ${name}`), 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([ics], { type: 'text/calendar' })); a.download = (d.flightNo || 'flight').replace(/\W/g, '') + '.ics'; document.body.appendChild(a); a.click(); a.remove();
+}
+function editItem(it) { S.back = S.tab; S.edit = it; S.tab = 'log'; ls.set('tt-tab', 'log'); render(); scrollTo(0, 0); }
+
+/* ---------- Overview ---------- */
+function reminders(flights) {
+  const now = Date.now(); const out = [];
+  for (const f of flights) {
+    const d = f.details || {}; const t = utcMs(d.depart, d.from); if (t == null || t < now) continue; const h = (t - now) / 36e5; const n = flightHead(f);
+    if (h <= 48 && !d.checkinDone) out.push(`<b>Check in online for ${esc(n)}</b>: departs ${esc(dshort(d.depart))} ${esc(hm(d.depart))}${d.fromTerminal ? ' from ' + esc(d.fromTerminal) : ''}. Online check-in is usually open now.`);
+    else if (h <= 24 * 7 && !d.seatDone) out.push(`<b>Pick your seats for ${esc(n)}</b> (departs ${esc(dshort(d.depart))}).`);
+  }
+  return out.slice(0, 3);
+}
+function overviewView() {
+  const { total, byCur, missing, cats, b } = ledger(); const mem = active();
+  const its = expenses(); const key = i => (i.details?.depart || itemDate(i)) + (i.time || '');
+  const flights = its.filter(i => i.cat === 'flight').sort((a, c) => key(a).localeCompare(key(c)));
+  const trans = its.filter(i => i.cat === 'transport').sort((a, c) => key(a).localeCompare(key(c)));
+  const stays = its.filter(i => i.cat === 'stay').sort((a, c) => itemDate(a).localeCompare(itemDate(c)));
+  const me = myId(); const mine = me && b[me] ? b[me].share : null;
+  let h = '';
+  if (isOwner() && S.requests.length) h += `<button class="note wide" data-tab="trip">${S.requests.length} ${S.requests.length > 1 ? 'people are' : 'person is'} asking to join. Tap to review.</button>`;
+  for (const r of reminders(flights)) h += `<div class="remind">${r}</div>`;
+  h += `<div class="hero"><span class="muted small">Total spent so far</span><div class="big">${fmt(total, 'SGD')}</div>
+  <div class="cur">${Object.entries(byCur).map(([c, v]) => `<span>${esc(fmt(v, c))}</span>`).join('') || '<span>Nothing logged yet</span>'}</div>
+  <div class="stats"><div class="stat"><span class="muted small">Per person (avg)</span><b>${fmt(mem.length ? total / mem.length : 0, 'SGD')}</b></div><div class="stat"><span class="muted small">${mine != null ? 'Your share' : 'Entries'}</span><b>${mine != null ? fmt(mine, 'SGD') : its.filter(i => Number(i.amount) > 0).length}</b></div></div>
+  ${missing ? `<p class="small" style="color:var(--neg);margin:10px 0 0">${missing} entr${missing > 1 ? 'ies have' : 'y has'} no exchange rate, so not counted.</p>` : ''}</div>`;
+  h += `<div class="sech"><h2>Flights</h2><label class="linkbtn">+ Screenshot<input type="file" accept="image/*" hidden data-scan="flight"></label><button class="linkbtn" data-act="addbk" data-k="flight">+ Type</button></div>`;
+  h += flights.length ? `<div class="bk">${flights.map(f => bookingCard(f, `data-act="flight" data-id="${esc(f.id)}"`)).join('')}</div>` : `<div class="empty">No flights yet.</div>`;
+  if (trans.length) h += `<h2>Getting around</h2><div class="bk">${trans.map(f => bookingCard(f, `data-act="edit" data-id="${esc(f.id)}"`)).join('')}</div>`;
+  h += `<div class="sech"><h2>Hotels</h2><label class="linkbtn">+ Screenshot<input type="file" accept="image/*" hidden data-scan="stay"></label><button class="linkbtn" data-act="addbk" data-k="stay">+ Type</button></div>`;
+  h += stays.length ? `<div class="bk">${stays.map(s => bookingCard(s, `data-act="hotel" data-id="${esc(s.id)}"`)).join('')}</div>` : `<div class="empty">No hotels yet.</div>`;
+  const ck = Object.keys(CATS).filter(k => cats[k] > 0);
+  if (ck.length) { const mx = Math.max(...ck.map(k => cats[k])); h += `<h2>Where it went</h2><div class="bars">${ck.sort((a, c) => cats[c] - cats[a]).map(k => `<div class="bar" style="--c:${CATS[k].c}"><span>${CATS[k].l}</span><i style="width:${Math.max(2, cats[k] / mx * 100)}%"></i><b>${fmt(cats[k], 'SGD')}</b></div>`).join('')}</div>`; }
+  return h + '<p style="height:8px"></p>';
+}
+
+/* ---------- Statement ---------- */
+function statementView() {
+  const f = S.stmt;
+  return `<div class="filters"><select id="sf-who" aria-label="Person"><option value="">Everyone</option>${members().map(m => `<option value="${esc(m.id)}" ${f.who === m.id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>
+  <select id="sf-cat" aria-label="Category"><option value="">All categories</option>${Object.entries(CATS).map(([k, c]) => `<option value="${k}" ${f.cat === k ? 'selected' : ''}>${c.l}</option>`).join('')}<option value="payment" ${f.cat === 'payment' ? 'selected' : ''}>Transfers</option></select>
+  <input id="sf-q" type="search" placeholder="Search entries" value="${esc(f.q)}"></div>
+  <div class="actions" style="margin-top:6px"><span class="small muted" id="sf-count"></span><span class="sp"></span><label class="tog small"><input type="checkbox" id="sf-sgd" ${S.showSGD ? 'checked' : ''}> SGD</label><button class="linkbtn" id="sf-order">${f.newest ? 'Newest first' : 'Oldest first'}</button></div>
+  <div class="stmt" id="stmt"></div>`;
+}
+function wireStatement() {
+  const f = S.stmt; const draw = () => { $('#stmt').innerHTML = statementRows(); };
+  $('#sf-who').onchange = e => { f.who = e.target.value; draw(); }; $('#sf-cat').onchange = e => { f.cat = e.target.value; draw(); };
+  $('#sf-q').oninput = e => { f.q = e.target.value; draw(); }; $('#sf-order').onclick = e => { f.newest = !f.newest; e.target.textContent = f.newest ? 'Newest first' : 'Oldest first'; draw(); };
+  $('#sf-sgd').onchange = e => { S.showSGD = e.target.checked; draw(); };
+  draw();
+}
+function involved(i) { return i.cat === 'payment' ? [i.from, i.to] : [i.paidBy, ...(i.split?.mode === 'custom' ? Object.keys(i.split.custom || {}) : (i.split?.ids || []))]; }
+function statementRows() {
+  const f = S.stmt; const q = f.q.trim().toLowerCase();
+  const rows = S.items.filter(i => {
+    if (f.cat === 'payment') { if (i.cat !== 'payment') return false; } else if (i.cat === 'payment') return false;
+    if (f.cat && f.cat !== 'payment' && i.cat !== f.cat) return false;
+    if (i.cat !== 'payment' && !(Number(i.amount) > 0)) return false;
+    if (f.who && !involved(i).includes(f.who)) return false;
+    if (q && !(String(i.title || '') + ' ' + String(i.notes || '') + ' ' + (CATS[i.cat]?.l || '')).toLowerCase().includes(q)) return false;
+    return true;
+  });
+  rows.sort((a, c) => (itemDate(a) + (a.time || '') + String(a.at || '')).localeCompare(itemDate(c) + (c.time || '') + String(c.at || '')));
+  let run = 0; const dayEnd = {}; const withRun = rows.map(i => { const s = i.cat === 'payment' ? Number(i.amount) : toSGD(Number(i.amount), i.cur, i.rate); if (i.cat !== 'payment' && s != null) run += s; dayEnd[itemDate(i)] = run; return { i, s }; });
+  const total = run; if (f.newest) withRun.reverse(); const filtered = f.who || f.cat || f.q;
+  const cnt = $('#sf-count'); if (cnt) cnt.textContent = `${rows.length} entr${rows.length === 1 ? 'y' : 'ies'}`;
+  if (!rows.length) return `<div class="empty" style="margin-top:12px">${S.items.length ? 'Nothing matches.' : 'No spending logged yet. Tap Log to add the first one.'}</div>`;
+  let h = '', last = null;
+  for (const { i, s } of withRun) {
+    const d = itemDate(i); if (d !== last) { h += `<div class="dayh"><span>${esc(dlong(d))}</span>${filtered ? '' : `<span>${fmt(dayEnd[d], 'SGD')} to date</span>`}</div>`; last = d; }
+    if (i.cat === 'payment') { h += `<button class="tx pay" data-act="payinfo" data-id="${esc(i.id)}"><span class="d">${esc(nameOf(i.from))} paid ${esc(nameOf(i.to))}</span><span class="a">${fmt(Number(i.amount), 'SGD')}</span><span class="m">Transfer</span><span class="s"></span></button>`; continue; }
+    const sp = i.split || {}; const n = sp.mode === 'custom' ? Object.values(sp.custom || {}).filter(v => Number(v) > 0).length : (sp.ids?.length || active().length);
+    const who = sp.mode === 'none' ? 'Not split' : `${nameOf(i.paidBy)} paid · ${sp.mode === 'custom' ? 'custom split' : 'split ' + n}`;
+    h += `<button class="tx" data-act="edit" data-id="${esc(i.id)}" style="--c:${(CATS[i.cat] || CATS.other).c}"><span class="d"><span class="tag"></span>${esc(i.title || CATS[i.cat]?.l)}</span><span class="a">${fmt(Number(i.amount), i.cur)}</span>
+    <span class="m">${esc((CATS[i.cat] || CATS.other).l)} · ${esc(who)}${i.img ? ' · photo' : ''}</span><span class="s">${i.cur !== 'SGD' && S.showSGD ? (s == null ? 'no rate' : '≈ ' + fmt(s, 'SGD')) : ''}</span></button>`;
+  }
+  return h + (f.cat === 'payment' ? '' : `<div class="tot"><span>${filtered ? 'Total shown' : 'Trip total'}</span><span>${fmt(total, 'SGD')}</span></div>`);
+}
+
+/* ---------- Owes ---------- */
+function owesView() {
+  const { b, missing, total } = ledger(); const tx = settle(b);
+  let h = '<h2>Who owes whom</h2><p class="small muted" style="margin:-4px 0 10px">Everything so far, in SGD. Settle these once the trip ends.</p>';
+  h += tx.length ? `<div class="settle">${tx.map(x => `<div class="tix"><div class="who">${esc(nameOf(x.from))}<span>pays</span>${esc(nameOf(x.to))}</div><div class="amt">${fmt(x.amount, 'SGD')}</div><button class="btn" data-act="settle" data-from="${esc(x.from)}" data-to="${esc(x.to)}" data-amt="${x.amount}">Mark as paid</button></div>`).join('')}</div>`
+    : `<div class="square">${expenses().some(i => Number(i.amount) > 0) ? 'Everyone is square.' : 'Nothing owed yet.'}</div>`;
+  if (missing) h += `<div class="note">${missing} entr${missing > 1 ? 'ies are' : 'y is'} left out because the currency has no rate.</div>`;
+  h += `<div class="row" style="margin-top:12px"><button class="btn" data-act="copysum">Copy summary</button><button class="btn" data-act="sharesum">Share summary</button></div>`;
+  h += `<h2>Each person</h2><table><thead><tr><th>Name</th><th>Paid</th><th>Share</th><th>Balance</th></tr></thead><tbody>${members().filter(m => !m.left || Math.abs(b[m.id].net) > 0.004 || b[m.id].paid).map(m => { const x = b[m.id]; const n = r2(x.net); return `<tr><td>${esc(m.name)}${m.left ? ' <span class="muted">(left)</span>' : ''}</td><td>${fmt(x.paid, 'SGD')}</td><td>${fmt(x.share, 'SGD')}</td><td class="${n > 0.004 ? 'pos' : n < -0.004 ? 'neg' : ''}">${n > 0.004 ? 'gets ' + fmt(n, 'SGD') : n < -0.004 ? 'owes ' + fmt(-n, 'SGD') : 'square'}</td></tr>`; }).join('')}</tbody></table>
+  <p class="small muted">Trip spend ${fmt(total, 'SGD')}. Rates: ${esc(Object.entries(S.trip.rates || {}).map(([c, r]) => `1 SGD = ${r} ${c}`).join(', ') || 'SGD only')}.</p>`;
+  return h;
+}
+function summaryText() {
+  const { b, total, missing } = ledger(); const tx = settle(b);
+  return [`${S.trip.name} — settle-up (SGD)`, `Trip spend: ${fmt(total, 'SGD')}`, '', ...(tx.length ? tx.map(x => `${nameOf(x.from)} pays ${nameOf(x.to)} ${fmt(x.amount, 'SGD')}`) : ['Everyone is square.']), '',
+    ...members().map(m => { const x = b[m.id]; const n = r2(x.net); return `${m.name}: paid ${fmt(x.paid, 'SGD')}, share ${fmt(x.share, 'SGD')}, ${n > 0.004 ? 'gets ' + fmt(n, 'SGD') : n < -0.004 ? 'owes ' + fmt(-n, 'SGD') : 'square'}`; }),
+    `Rates: ${Object.entries(S.trip.rates || {}).map(([c, r]) => `1 SGD = ${r} ${c}`).join(', ') || 'SGD only'}`,
+    ...(missing ? [`(${missing} entr${missing > 1 ? 'ies' : 'y'} left out: no exchange rate)`] : [])].join('\n');
+}
+
+/* ---------- People & trip settings ---------- */
+function peopleView() {
+  const t = S.trip; const own = isOwner(); const act = active();
+  let h = '';
+  if (own && S.requests.length) h += `<h2>Asking to join</h2><div class="bk">${S.requests.map(r => `<div class="req"><div><b>${esc(r.name)}</b><div class="muted small">Asked ${esc(new Date(r.at || 0).toLocaleString('en-SG', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))}</div></div><div class="actions"><button class="btn" data-act="decline" data-u="${esc(r.uid)}">Decline</button><button class="btn primary" data-act="approve" data-u="${esc(r.uid)}">Approve</button></div></div>`).join('')}</div>`;
+  if (own) h += `<h2>Invite</h2><p class="small muted" style="margin:0 0 8px">Send the link, then the password in a separate message. You approve everyone who asks.</p>
+    <div class="code">${esc(inviteLink(t.id))}</div><div class="pwrow"><span class="muted small">Password</span><b id="pwv">${S.pw ? esc(S.pw) : '••••••'}</b><button class="linkbtn" data-act="showpw">${S.pw ? 'Change' : 'Show'}</button></div>
+    <div class="row"><button class="btn red" data-act="share">Share invite link</button><button class="btn" data-act="copycode">Copy code</button></div>`;
+  h += `<h2>People <span class="muted small">${act.length} of ${t.pax}</span></h2><div class="people">${members().map(m => {
+    const tag = m.uid === t.owner ? 'Trip creator' : m.left ? 'Removed' : m.uid ? 'Joined' : 'Added by creator (no app)';
+    return `<div class="person ${m.left ? 'gone' : ''}"><div><b>${esc(m.name)}</b>${m.uid === S.uid ? ' <span class="muted small">(you)</span>' : ''}<div class="muted small">${tag}</div></div>${own && m.uid !== t.owner ? `<div class="actions"><button class="linkbtn" data-act="rename" data-id="${esc(m.id)}">Rename</button>${m.left ? '' : `<button class="linkbtn danger" data-act="kick" data-id="${esc(m.id)}">Remove</button>`}</div>` : ''}</div>`;
+  }).join('')}</div>`;
+  if (own) h += `<div class="row" style="margin-top:10px"><button class="btn" data-act="addperson" ${act.length >= t.pax ? 'disabled' : ''}>Add someone without the app</button><button class="btn" data-act="tripedit">Trip details & currencies</button></div>${act.length >= t.pax ? '<p class="small muted">The trip is full. Raise the number of people in Trip details to add more.</p>' : ''}`;
+  h += `<h2>Currencies</h2><p class="small">${esc(Object.entries(t.rates || {}).map(([c, r]) => `1 SGD = ${r} ${c}`).join(' · ') || 'SGD only')}</p>`;
+  if (own) h += `<h2>Records</h2><p class="small muted" style="margin:0 0 8px">Download everything: statement, who owes whom, flights and hotels.</p><div class="row"><button class="btn" data-act="pdf">Download PDF</button><button class="btn" data-act="xlsx">Download Excel</button></div><p class="status" id="expst" style="margin-top:6px"></p>`;
+  h += `<h2>This phone</h2><div class="actions"><button class="linkbtn" data-act="home">Switch trip</button><button class="linkbtn" data-act="forget" data-id="${esc(t.id)}">Remove trip from this phone</button>${own ? '<button class="linkbtn danger" data-act="deltrip">Delete trip for everyone</button>' : ''}</div>`;
+  return h;
+}
+function approveSheet(r) {
+  const t = S.trip; const act = active(); const slots = members().filter(m => !m.uid || m.left);
+  const full = act.length >= t.pax;
+  openSheet(`<form class="form" id="af"><h2>Approve ${esc(r.name)}?</h2>
+    <label>Add them as<select name="as">${full ? '' : `<option value="">A new person: ${esc(r.name)}</option>`}${slots.map(m => `<option value="${esc(m.id)}">${esc(m.name)} (${m.left ? 'removed before' : 'already on the trip, no app'})</option>`).join('')}</select></label>
+    <p class="muted small" style="margin:0">Pick an existing name if this is someone rejoining on a new phone, or a person you added earlier.</p>
+    ${full && !slots.length ? '<p class="err">The trip is full. Raise the number of people in Trip details first.</p>' : ''}
+    <p class="err" id="aerr"></p><div class="actions"><span class="sp"></span><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary" ${full && !slots.length ? 'disabled' : ''}>Approve</button></div></form>`, sh => {
+    sh.querySelector('#af').onsubmit = e => {
+      e.preventDefault(); const as = e.target.elements.as.value; let mem = members().map(m => ({ ...m }));
+      if (as) { const m = mem.find(x => x.id === as); if (m.uid && !m.left && m.uid !== r.uid) { sh.querySelector('#aerr').textContent = 'That person already has the app.'; return; } m.uid = r.uid; delete m.left; }
+      else { if (act.length >= t.pax) { sh.querySelector('#aerr').textContent = 'The trip is full.'; return; } mem.push({ id: 'p' + uid(), name: r.name.slice(0, 40), uid: r.uid }); }
+      const uids = [...new Set([...(t.memberUids || []), r.uid])];
+      if (uids.length > t.pax) { sh.querySelector('#aerr').textContent = 'The trip is full. Raise the number of people first.'; return; }
+      S.store.updTrip(t.id, { members: mem, memberUids: uids }); S.store.setRequest(t.id, r.uid, 'approved'); closeSheet(); toast(`${r.name} can now see and add to the trip`);
+    };
+  });
+}
+function kick(id) {
+  const t = S.trip; const m = members().find(x => x.id === id); if (!m) return;
+  openSheet(`<div class="form"><h2>Remove ${esc(m.name)}?</h2><p style="margin:0">They lose access straight away.${S.items.some(i => involved(i).includes(id)) ? ' Their past entries stay, so the balances still add up.' : ''}</p><div class="actions"><span class="sp"></span><button class="btn" data-act="close">Cancel</button><button class="btn danger" id="kgo">Remove</button></div></div>`, sh => {
+    sh.querySelector('#kgo').onclick = () => {
+      const used = S.items.some(i => involved(i).includes(id));
+      const mem = used ? members().map(x => x.id === id ? { ...x, uid: null, left: true } : x) : members().filter(x => x.id !== id);
+      S.store.updTrip(t.id, { members: mem, memberUids: (t.memberUids || []).filter(u => u !== m.uid) });
+      if (m.uid) S.store.delRequest(t.id, m.uid); closeSheet(); toast(`${m.name} removed`);
+    };
+  });
+}
+function tripEditSheet() {
+  const t = S.trip; const e = { countries: [...(t.countries || [])], rates: { ...(t.rates || {}) }, pax: t.pax, q: '' };
+  const curs = () => [...new Set([...e.countries.map(c => COUNTRIES.find(x => x.c === c)?.cur), ...Object.keys(e.rates)].filter(c => c && c !== 'SGD'))];
+  openSheet(`<form class="form" id="te" novalidate><h2>Trip details</h2><label>Trip name<input name="name" value="${esc(t.name)}" maxlength="60"></label>
+    <div class="row"><label>Start<input type="date" name="start" value="${esc(t.start || '')}"></label><label>End<input type="date" name="end" value="${esc(t.end || '')}"></label></div>
+    <label>Number of people</label><div class="stepper"><button type="button" class="x" data-d="-1">−</button><b id="paxn">${e.pax}</b><button type="button" class="x" data-d="1">+</button></div>
+    <fieldset><legend>Countries</legend><input id="cq" type="search" placeholder="Search countries"><div class="chipgrid" id="cgrid"></div></fieldset>
+    <fieldset><legend>Currencies</legend><div id="crates" class="form"></div><button type="button" class="linkbtn" id="rfetch">Use today’s rates</button><p class="small muted" id="cnote" style="margin:0"></p></fieldset>
+    <p class="err" id="terr"></p><div class="actions"><span class="sp"></span><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary">Save</button></div></form>`, sh => {
+    const q = s => sh.querySelector(s);
+    const grid = () => { const s = q('#cq').value.trim().toLowerCase(); q('#cgrid').innerHTML = COUNTRIES.filter(c => e.countries.includes(c.c) || (s && c.n.toLowerCase().includes(s))).map(c => `<button type="button" class="${e.countries.includes(c.c) ? 'on' : ''}" data-c="${c.c}">${esc(c.n)} <span>${c.cur}</span></button>`).join(''); };
+    const rates = () => { q('#crates').innerHTML = curs().map(c => `<div class="crow"><b>${c}</b><span>1 SGD =</span><input data-r="${c}" inputmode="decimal" value="${esc(e.rates[c] ?? '')}" aria-label="${c} rate"><span></span></div>`).join('') || '<p class="muted small" style="margin:0">SGD only.</p>'; };
+    q('.stepper').onclick = ev => { const b = ev.target.closest('[data-d]'); if (!b) return; e.pax = Math.max(Math.max(1, active().length, (t.memberUids || []).length), Math.min(50, e.pax + +b.dataset.d)); q('#paxn').textContent = e.pax; };
+    q('#cq').oninput = grid; q('#cgrid').onclick = ev => { const b = ev.target.closest('[data-c]'); if (!b) return; const c = b.dataset.c; e.countries = e.countries.includes(c) ? e.countries.filter(x => x !== c) : [...e.countries, c]; grid(); rates(); };
+    q('#crates').oninput = ev => { const r = ev.target.dataset.r; if (r) e.rates[r] = num(ev.target.value); };
+    q('#rfetch').onclick = async () => { q('#cnote').textContent = 'Getting today’s rates…'; const r = await fetchRates(curs()); if (r) { Object.assign(e.rates, r.rates); q('#cnote').textContent = r.note + ' Changing a rate updates every entry that uses it.'; rates(); } else q('#cnote').textContent = 'Couldn’t get rates right now.'; };
+    grid(); rates();
+    q('#te').onsubmit = ev => {
+      ev.preventDefault(); const f = ev.target; const name = f.elements.name.value.trim(); if (!name) { q('#terr').textContent = 'Give the trip a name.'; return; }
+      const rs = {}; for (const c of curs()) { if (!(e.rates[c] > 0)) { q('#terr').textContent = `Add a rate for ${c}.`; return; } rs[c] = e.rates[c]; }
+      S.store.updTrip(t.id, { name, start: f.elements.start.value || '', end: f.elements.end.value || '', pax: e.pax, countries: e.countries, rates: rs });
+      S.store.setInfo(t.id, { name, ownerName: nameOf(myId()) }); closeSheet(); toast('Trip saved');
+    };
+  });
+}
+
+/* ---------- Log tab (entry form) ---------- */
+function mountLog(root) {
+  const t = S.trip; const mem = members(); const act = active(); const pre = S.edit || {}; const editing = !!pre.id;
+  const it = JSON.parse(JSON.stringify(Object.assign({ cat: 'food', title: '', date: defDate(), time: '', amount: '', cur: curList()[0] || 'SGD', rate: null, paidBy: myId() || act[0]?.id || '', split: { mode: 'equal', ids: act.map(m => m.id), custom: {} }, details: {}, notes: '', img: null }, pre)));
+  if (!it.split || !it.split.mode) it.split = { mode: 'equal', ids: act.map(m => m.id), custom: {} };
+  if (editing && it.split.mode === 'none' && !(Number(it.amount) > 0) && (it.cat === 'flight' || it.cat === 'stay')) it.split = { mode: 'equal', ids: act.map(m => m.id), custom: {} }, it.paidBy = it.paidBy || myId() || act[0]?.id || '';
+  it.split.custom = it.split.custom || {}; it.split.ids = it.split.ids || act.map(m => m.id); it.details = it.details || {}; if (!CATS[it.cat]) it.cat = 'other';
+  let newBlob = null, dropImg = false;
+  const curs = [...new Set([...curList(), 'SGD', it.cur].filter(Boolean))];
+  const payers = mem.filter(m => !m.left || m.id === it.paidBy);
+  root.innerHTML = `${editing ? `<div class="editing"><span>Editing: ${esc(it.title || 'entry')}</span><button class="linkbtn" id="fcancel">Cancel</button></div>` : `<div class="scan"><label class="btn red">Read receipt<input type="file" id="ocr" accept="image/*" hidden></label><label class="btn">Take photo<input type="file" id="ocrcam" accept="image/*" capture="environment" hidden></label></div><p class="status" id="ocrstat" style="margin-top:8px">Snap a receipt and the amount, date and currency are filled in for you to check.</p>`}
+  <form class="form" id="f" novalidate style="margin-top:14px">
+  <div class="seg" id="fcat">${Object.entries(CATS).map(([k, c]) => `<button type="button" data-c="${k}" class="${k === it.cat ? 'on' : ''}">${c.l}</button>`).join('')}</div>
+  <label>What was it<input name="title" value="${esc(it.title)}" placeholder="e.g. Dinner at Ichiran" autocomplete="off"></label>
+  <div class="row"><label>Amount<input name="amount" inputmode="decimal" value="${esc(it.amount ?? '')}" placeholder="0"></label><label>Currency<select name="cur">${curs.map(c => `<option ${c === it.cur ? 'selected' : ''}>${esc(c)}</option>`).join('')}<option value="__new">Other…</option></select></label></div>
+  <div class="rateline" id="rateline"></div>
+  <div class="row"><label>Date<input type="date" name="date" value="${esc(isDate(it.date) ? it.date : '')}"></label><label>Time<input type="time" name="time" value="${esc(it.time || '')}"></label></div>
+  <label id="paidwrap">Paid by<select name="paidBy">${payers.map(m => `<option value="${esc(m.id)}" ${m.id === it.paidBy ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select></label>
+  <fieldset><legend>Split</legend><div class="seg" id="fmode">${[['equal', 'Equally'], ['custom', 'Custom amounts'], ['none', 'Don’t split']].map(([k, l]) => `<button type="button" data-m="${k}" class="${it.split.mode === k ? 'on' : ''}">${l}</button>`).join('')}</div><div id="splitbox"></div></fieldset>
+  <div id="detbox"></div>
+  <label>Notes<textarea name="notes" rows="2">${esc(it.notes || '')}</textarea></label>
+  <div class="imgrow" id="imgrow"></div>
+  <p class="err" id="ferr"></p>
+  <div class="actions" id="facts">${editing ? '<button type="button" class="btn danger" id="fdel">Delete</button>' : ''}<span class="sp"></span><button class="btn primary" id="fsave">${editing ? 'Save changes' : 'Save entry'}</button></div></form>`;
+  const f = root.querySelector('#f'); const F = n => f.elements[n]; const amount = () => num(F('amount').value); const q = s => root.querySelector(s);
+  function rateline() {
+    const cur = F('cur').value; const el = q('#rateline'); if (cur === 'SGD' || cur === '__new') { if (cur === 'SGD') el.innerHTML = ''; return; }
+    const tr = Number(t.rates?.[cur]) || ''; const v = it.rate || tr;
+    el.innerHTML = `<span>1 SGD =</span><input name="rate" inputmode="decimal" value="${esc(v)}" aria-label="Exchange rate"><span>${esc(cur)}</span><b id="conv"></b>${!tr ? '<span>(new currency, saved to the trip)</span>' : ''}`;
+    F('rate').oninput = () => { it.rate = num(F('rate').value); conv(); }; conv();
+  }
+  function conv() { const el = q('#conv'); if (!el) return; const a = amount(), r = num(F('rate')?.value); el.textContent = a && r ? '≈ ' + fmt(a / r, 'SGD') : ''; }
+  function collectSplit() {
+    if (it.split.mode === 'equal') it.split.ids = [...root.querySelectorAll('#splitbox input[data-who]:checked')].map(x => x.dataset.who);
+    if (it.split.mode === 'custom') for (const x of root.querySelectorAll('#splitbox input[data-cid]')) it.split.custom[x.dataset.cid] = num(x.value);
+  }
+  const curNow = () => { const c = F('cur').value; if (c !== '__new') return c; const n = (F('newcur')?.value || '').toUpperCase(); return /^[A-Z]{3}$/.test(n) ? n : 'SGD'; };
+  function splitbox() {
+    const el = q('#splitbox'); const m = it.split.mode; q('#paidwrap').style.display = m === 'none' ? 'none' : '';
+    if (m === 'none') { el.innerHTML = '<p class="muted small" style="margin:0">Logged for the record only, e.g. each person paid their own flight. Not added to anyone’s balance.</p>'; return; }
+    if (m === 'equal') {
+      el.innerHTML = `<div class="who-pick">${act.map(x => `<label><input type="checkbox" data-who="${esc(x.id)}" ${it.split.ids.includes(x.id) ? 'checked' : ''}>${esc(x.name)}</label>`).join('')}</div><p class="muted small" id="each" style="margin:0"></p>`;
+      const upd = () => { collectSplit(); const a = amount(), n = it.split.ids.length; q('#each').textContent = a && n ? `${fmt(a / n, curNow())} each across ${n}` : ''; };
+      el.onchange = upd; upd(); return;
+    }
+    el.innerHTML = `<div class="custom">${act.map(x => `<span>${esc(x.name)}</span><input data-cid="${esc(x.id)}" inputmode="decimal" value="${esc(it.split.custom[x.id] ?? '')}" placeholder="0" aria-label="${esc(x.name)} share">`).join('')}</div><p class="muted small" id="left" style="margin:0"></p>`;
+    const upd = () => { collectSplit(); const a = amount() || 0; let s = 0; for (const x of act) s += Number(it.split.custom[x.id]) || 0; const l = r2(a - s); const c = curNow(); q('#left').textContent = Math.abs(l) < 0.01 ? 'Adds up.' : l > 0 ? `${fmt(l, c)} still to assign` : `${fmt(-l, c)} over the total`; };
+    el.oninput = upd; upd();
+  }
+  function collectDet() { for (const x of root.querySelectorAll('#detbox [data-d]')) it.details[x.dataset.d] = x.value.trim(); }
+  function detbox() {
+    const el = q('#detbox'); const ds = DETAILS[it.cat]; if (!ds) { el.innerHTML = ''; return; }
+    el.innerHTML = `<fieldset><legend>${CATS[it.cat].l} details</legend><div class="row">${ds.map(([k, l, ty]) => `<label>${l}<input data-d="${k}" type="${ty || 'text'}" value="${esc(ty === 'datetime-local' ? String(it.details[k] || '').slice(0, 16) : it.details[k] || '')}"></label>`).join('')}</div></fieldset>`;
+  }
+  function imgrow() {
+    const el = q('#imgrow'); const has = newBlob || (it.img && !dropImg);
+    if (has) {
+      el.innerHTML = `<div id="pv"></div><button type="button" class="linkbtn" id="rmimg">Remove photo</button>`; const pv = el.querySelector('#pv');
+      if (newBlob) pv.innerHTML = `<img alt="Attached photo" src="${URL.createObjectURL(newBlob)}">`; else { pv.innerHTML = `<img alt="Receipt" data-img="${esc(it.img)}">`; hydrateImgs(pv); }
+      el.querySelector('#rmimg').onclick = () => { newBlob = null; dropImg = true; imgrow(); }; return;
+    }
+    el.innerHTML = `<label class="btn">Attach photo or screenshot<input type="file" accept="image/*" hidden id="att"></label>`;
+    el.querySelector('#att').onchange = async e => { const fl = e.target.files[0]; if (fl) { newBlob = await shrink(fl, 1800, .85); dropImg = false; imgrow(); } };
+  }
+  q('#fcat').onclick = e => { const b = e.target.closest('[data-c]'); if (!b) return; collectDet(); it.cat = b.dataset.c; root.querySelectorAll('#fcat button').forEach(x => x.classList.toggle('on', x === b)); detbox(); };
+  q('#fmode').onclick = e => { const b = e.target.closest('[data-m]'); if (!b) return; collectSplit(); it.split.mode = b.dataset.m; root.querySelectorAll('#fmode button').forEach(x => x.classList.toggle('on', x === b)); splitbox(); };
+  F('cur').onchange = () => {
+    if (F('cur').value === '__new') { q('#rateline').innerHTML = `<span>Code</span><input name="newcur" maxlength="3" placeholder="e.g. THB" aria-label="Currency code" style="width:80px;text-transform:uppercase"><span>1 SGD =</span><input name="rate" inputmode="decimal" aria-label="Exchange rate">`; return; }
+    it.rate = null; rateline(); splitbox();
+  };
+  F('amount').oninput = () => { conv(); q('#splitbox').dispatchEvent(new Event(it.split.mode === 'custom' ? 'input' : 'change')); };
+  rateline(); splitbox(); detbox(); imgrow();
+  const cancel = q('#fcancel'); if (cancel) cancel.onclick = () => { const b = S.back || 'statement'; S.edit = null; setTab(b === 'log' ? 'statement' : b); };
+  const ocrIn = async e => {
+    const fl = e.target.files[0]; e.target.value = ''; if (!fl) return; const st = q('#ocrstat');
+    newBlob = await shrink(fl, 1800, .85); dropImg = false; imgrow();
+    const c = F('cur').value; st.className = 'status busy'; st.textContent = 'Reading the receipt on your phone… (first time downloads the reader)';
+    try {
+      const text = await readImage(newBlob, ocrLang(c === '__new' ? curList() : [c, ...curList()]), p => { st.textContent = `Reading… ${p}%`; });
+      const r = parseReceipt(text, c === '__new' ? 'SGD' : c);
+      if (r.amount != null) F('amount').value = r.amount;
+      if (r.cur && [...F('cur').options].some(o => o.value === r.cur)) { F('cur').value = r.cur; it.rate = null; rateline(); }
+      if (r.date) F('date').value = r.date; if (r.time) F('time').value = r.time;
+      if (r.title && !F('title').value) F('title').value = r.title;
+      conv(); splitbox();
+      st.className = 'status'; st.textContent = r.amount != null ? `Found ${fmt(r.amount, r.cur)}. Please check it matches the receipt.` : 'Couldn’t spot the total. Please type it in.';
+    } catch (x) { st.className = 'status'; st.textContent = 'Couldn’t read the photo here (needs signal the first time). Please type the details.'; }
+  };
+  const o1 = q('#ocr'), o2 = q('#ocrcam'); if (o1) o1.onchange = ocrIn; if (o2) o2.onchange = ocrIn;
+  const back = () => { const b = S.back || 'statement'; S.edit = null; setTab(b === 'log' ? 'statement' : b); };
+  const del = q('#fdel');
+  if (del) del.onclick = () => {
+    q('#facts').innerHTML = `<span>Delete this entry for everyone?</span><span class="sp"></span><button type="button" class="btn" id="fkeep">Keep</button><button type="button" class="btn danger" id="fdel2">Delete</button>`;
+    q('#fkeep').onclick = () => { S.edit = S.items.find(x => x.id === it.id) || null; render(); };
+    q('#fdel2').onclick = () => { S.store.delItem(S.tripId, it.id); if (it.img) S.store.delImg(S.tripId, it.img); toast('Deleted'); back(); };
+  };
+  f.onsubmit = async e => {
+    e.preventDefault(); const err = q('#ferr'); err.textContent = ''; collectDet(); collectSplit();
+    let cur = F('cur').value;
+    if (cur === '__new') { cur = String(F('newcur')?.value || '').trim().toUpperCase(); if (!/^[A-Z]{3}$/.test(cur)) { err.textContent = 'Enter a 3-letter currency code, like THB.'; return; } }
+    const a = amount(); const rate = cur === 'SGD' ? null : num(F('rate')?.value);
+    const title = F('title').value.trim() || (it.cat === 'flight' ? [it.details.airline, it.details.flightNo].filter(Boolean).join(' ') : '');
+    if (!title) { err.textContent = 'Give it a short name.'; return; }
+    if (a != null && a < 0) { err.textContent = 'Amount can’t be negative.'; return; }
+    if (a && cur !== 'SGD' && !(rate > 0)) { err.textContent = `Add the exchange rate: how many ${cur} for 1 SGD.`; return; }
+    if (a && it.split.mode !== 'none') {
+      if (!F('paidBy').value) { err.textContent = 'Who paid?'; return; }
+      if (it.split.mode === 'equal' && !it.split.ids.length) { err.textContent = 'Pick at least one person to split with.'; return; }
+      if (it.split.mode === 'custom') { let s = 0; for (const x of act) s += Number(it.split.custom[x.id]) || 0; if (Math.abs(s - a) > 0.01) { err.textContent = 'Custom amounts need to add up to the total.'; return; } }
+    }
+    const tr = Number(t.rates?.[cur]); const newRate = cur !== 'SGD' && rate > 0 && !tr ? rate : null;
+    const btn = q('#fsave'); btn.disabled = true; btn.textContent = 'Saving…';
+    let img = dropImg ? null : (it.img || null);
+    if (newBlob) { const d = await imageForStore(newBlob); if (d) { const old = it.img; img = S.store.putImg(S.tripId, d); if (old && old !== img) S.store.delImg(S.tripId, old); } }
+    else if (dropImg && it.img) S.store.delImg(S.tripId, it.img);
+    const custom = {}; for (const x of mem) { const v = Number(it.split.custom[x.id]); if (v) custom[x.id] = v; }
+    const details = {}; for (const k in it.details) if (it.details[k] !== '' && it.details[k] != null) details[k] = typeof it.details[k] === 'boolean' ? it.details[k] : String(it.details[k]);
+    const doc = {
+      cat: it.cat, title, date: F('date').value || (it.cat === 'stay' ? details.checkIn || '' : (details.depart || '').slice(0, 10)), time: F('time').value || '', amount: a, cur, rate: rate > 0 && rate !== tr && !newRate ? rate : null,
+      paidBy: F('paidBy').value || '', split: a ? { mode: it.split.mode, ids: it.split.ids.filter(id => mem.some(x => x.id === id)), custom } : { mode: 'none', ids: [], custom: {} },
+      details, notes: F('notes').value.trim(), img, by: it.by || myId(), at: it.at || Date.now(), upd: Date.now()
+    };
+    if (newRate) S.store.updTrip(t.id, { rates: Object.assign({}, t.rates || {}, { [cur]: newRate }) });
+    S.store.setItem(S.tripId, editing ? it.id : null, doc);
+    toast(editing ? 'Saved' : `Saved: ${title}${a ? ' ' + fmt(a, cur) : ''}`);
+    if (editing) back(); else { S.edit = null; render(); scrollTo(0, 0); }
+  };
+}
+
+/* ---------- export: Excel + PDF (trip creator) ---------- */
+function rowsFor() {
+  const exp = expenses().filter(i => Number(i.amount) > 0).sort((a, c) => (itemDate(a) + (a.time || '')).localeCompare(itemDate(c) + (c.time || '')));
+  const pays = S.items.filter(i => i.cat === 'payment').sort((a, c) => (a.date || '').localeCompare(c.date || ''));
+  const flights = expenses().filter(i => i.cat === 'flight').sort((a, c) => String(a.details?.depart || a.date).localeCompare(String(c.details?.depart || c.date)));
+  const stays = expenses().filter(i => i.cat === 'stay').sort((a, c) => itemDate(a).localeCompare(itemDate(c)));
+  const splitText = i => i.split?.mode === 'none' ? 'Not split' : i.split?.mode === 'custom' ? Object.entries(i.split.custom || {}).map(([k, v]) => `${nameOf(k)} ${v}`).join(', ') : (i.split?.ids?.length ? i.split.ids : active().map(m => m.id)).map(nameOf).join(', ');
+  return { exp, pays, flights, stays, splitText };
+}
+async function saveFile(blob, name) {
+  const file = new File([blob], name, { type: blob.type });
+  if (navigator.canShare && navigator.canShare({ files: [file] }) && /Mobi|Android|iPhone|iPad/.test(navigator.userAgent)) { try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e?.name === 'AbortError') return; } }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+}
+const fileBase = () => (S.trip.name || 'trip').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'trip';
+async function exportExcel(st) {
+  st.className = 'status busy'; st.textContent = 'Building the spreadsheet…';
+  try {
+    const X = await loadScript('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js', 'XLSX');
+    const { b, total } = ledger(); const tx = settle(b); const { exp, pays, flights, stays, splitText } = rowsFor(); const t = S.trip;
+    const wb = X.utils.book_new(); const add = (name, rows, widths) => { const ws = X.utils.aoa_to_sheet(rows); ws['!cols'] = widths.map(w => ({ wch: w })); X.utils.book_append_sheet(wb, ws, name); };
+    add('Summary', [[t.name], [drange(t.start, t.end)], ['People', active().map(m => m.name).join(', ')], ['Trip spend (SGD)', r2(total)], [], ['Settle up', '', 'SGD'], ...tx.map(x => [nameOf(x.from) + ' pays', nameOf(x.to), x.amount]), [],
+      ['Exchange rates (per 1 SGD)'], ...Object.entries(t.rates || {}).map(([c, r]) => [c, r]), [], ['Exported', new Date().toLocaleString('en-SG')]], [28, 22, 14]);
+    add('Balances', [['Name', 'Paid (SGD)', 'Share (SGD)', 'Balance (SGD)'], ...members().map(m => [m.name + (m.left ? ' (left)' : ''), r2(b[m.id].paid), r2(b[m.id].share), r2(b[m.id].net)])], [22, 14, 14, 14]);
+    add('Statement', [['Date', 'Time', 'Category', 'Description', 'Paid by', 'Split between', 'Amount', 'Currency', 'Rate (per SGD)', 'SGD', 'Notes'],
+      ...exp.map(i => { const s = toSGD(Number(i.amount), i.cur, i.rate); return [itemDate(i), i.time || '', CATS[i.cat]?.l || '', i.title, i.split?.mode === 'none' ? '' : nameOf(i.paidBy), splitText(i), Number(i.amount), i.cur, i.cur === 'SGD' ? 1 : perSGD(i.cur, i.rate), s == null ? '' : r2(s), i.notes || '']; }),
+      [], ['', '', '', 'Total', '', '', '', '', '', r2(total)]], [11, 7, 11, 32, 12, 30, 12, 9, 13, 12, 30]);
+    add('Transfers', [['Date', 'From', 'To', 'SGD'], ...pays.map(p => [p.date, nameOf(p.from), nameOf(p.to), Number(p.amount)])], [11, 18, 18, 12]);
+    add('Flights', [['Flight', 'From', 'Terminal', 'Departs', 'To', 'Terminal', 'Arrives', 'Booking no.', 'PNR', 'Seats', 'Cost', 'Currency'],
+      ...flights.map(f => { const d = f.details || {}; return [flightHead(f), d.from || '', d.fromTerminal || '', (d.depart || '').replace('T', ' '), d.to || '', d.toTerminal || '', (d.arrive || '').replace('T', ' '), d.ref || '', d.pnr || '', d.seats || '', Number(f.amount) || '', Number(f.amount) ? f.cur : '']; })], [18, 7, 9, 17, 7, 9, 17, 20, 10, 10, 10, 9]);
+    add('Hotels', [['Hotel', 'Check-in', 'Check-out', 'Nights', 'Address', 'Reservation no.', 'Cost', 'Currency'],
+      ...stays.map(s => { const d = s.details || {}; return [s.title, d.checkIn || '', d.checkOut || '', nights(d.checkIn, d.checkOut) || '', d.address || '', d.ref || '', Number(s.amount) || '', Number(s.amount) ? s.cur : '']; })], [32, 11, 11, 7, 36, 18, 10, 9]);
+    const out = X.write(wb, { bookType: 'xlsx', type: 'array' });
+    await saveFile(new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), fileBase() + '.xlsx');
+    st.className = 'status'; st.textContent = 'Excel file ready.';
+  } catch (e) { console.error(e); st.className = 'status'; st.textContent = 'Couldn’t build the file. You need signal the first time.'; }
+}
+function reportHTML() {
+  const t = S.trip; const { b, total, byCur } = ledger(); const tx = settle(b); const { exp, pays, flights, stays, splitText } = rowsFor();
+  const tr = (cells, cls) => `<tr class="pb ${cls || ''}">${cells.map(c => `<td>${c}</td>`).join('')}</tr>`;
+  return `<div class="rp"><h1 class="pb">${esc(t.name)}</h1><p class="pb">${esc(drange(t.start, t.end))} · ${esc(active().map(m => m.name).join(', '))}</p>
+  <div class="pb rbig"><span>Trip spend</span><b>${fmt(total, 'SGD')}</b><span>${esc(Object.entries(byCur).map(([c, v]) => fmt(v, c)).join(' · '))}</span></div>
+  <h2 class="pb">Settle up (SGD)</h2><table>${tx.length ? tx.map(x => tr([`${esc(nameOf(x.from))} pays ${esc(nameOf(x.to))}`, fmt(x.amount, 'SGD')])).join('') : tr(['Everyone is square', ''])}</table>
+  <h2 class="pb">Each person</h2><table>${tr(['Name', 'Paid', 'Share', 'Balance'], 'th')}${members().map(m => tr([esc(m.name), fmt(b[m.id].paid, 'SGD'), fmt(b[m.id].share, 'SGD'), fmt(r2(b[m.id].net), 'SGD')])).join('')}</table>
+  ${flights.length ? `<h2 class="pb">Flights</h2><table>${tr(['Flight', 'Departs', 'Arrives', 'Booking'], 'th')}${flights.map(f => { const d = f.details || {}; return tr([esc(flightHead(f)), esc(`${d.from || ''} ${d.fromTerminal || ''} ${dshort(d.depart)} ${hm(d.depart)}`), esc(`${d.to || ''} ${d.toTerminal || ''} ${dshort(d.arrive)} ${hm(d.arrive)}`), esc([d.ref, d.pnr].filter(Boolean).join(' / '))]); }).join('')}</table>` : ''}
+  ${stays.length ? `<h2 class="pb">Hotels</h2><table>${tr(['Hotel', 'Dates', 'Reservation', 'Cost'], 'th')}${stays.map(s => { const d = s.details || {}; return tr([esc(s.title), esc(`${dshort(d.checkIn)} – ${dshort(d.checkOut)}`), esc(d.ref || ''), Number(s.amount) ? fmt(Number(s.amount), s.cur) : '']); }).join('')}</table>` : ''}
+  <h2 class="pb">Statement</h2><table>${tr(['Date', 'Description', 'Paid by / split', 'Amount', 'SGD'], 'th')}${exp.map(i => { const s = toSGD(Number(i.amount), i.cur, i.rate); return tr([esc(dshort(itemDate(i))), esc(i.title), esc((i.split?.mode === 'none' ? '' : nameOf(i.paidBy) + ' · ') + splitText(i)), fmt(Number(i.amount), i.cur), s == null ? '—' : fmt(s, 'SGD')]); }).join('')}${tr(['', '<b>Total</b>', '', '', `<b>${fmt(total, 'SGD')}</b>`])}</table>
+  ${pays.length ? `<h2 class="pb">Transfers</h2><table>${pays.map(p => tr([esc(dshort(p.date)), `${esc(nameOf(p.from))} paid ${esc(nameOf(p.to))}`, fmt(Number(p.amount), 'SGD')])).join('')}</table>` : ''}
+  <p class="pb rnote">Rates per 1 SGD: ${esc(Object.entries(t.rates || {}).map(([c, r]) => `${c} ${r}`).join(', ') || 'SGD only')}. Exported ${esc(new Date().toLocaleString('en-SG'))} from Trip Tab.</p></div>`;
+}
+async function exportPDF(st) {
+  st.className = 'status busy'; st.textContent = 'Building the PDF…';
+  const box = document.createElement('div'); box.className = 'rpbox'; box.innerHTML = reportHTML(); document.body.appendChild(box);
+  try {
+    const [h2c, jsp] = await Promise.all([loadScript('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js', 'html2canvas'), loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js', 'jspdf')]);
+    const el = box.firstElementChild; const W = el.offsetWidth; const pageH = Math.floor(W * 297 / 210) - 60; const top0 = el.getBoundingClientRect().top;
+    const breaks = [...el.querySelectorAll('.pb')].map(x => x.getBoundingClientRect().bottom - top0).sort((a, c) => a - c);
+    const total = el.scrollHeight; const canvas = await h2c(el, { scale: 2, backgroundColor: '#ffffff', windowWidth: W });
+    const pdf = new jsp.jsPDF({ unit: 'pt', format: 'a4' }); const pw = pdf.internal.pageSize.getWidth(); const k = pw / W; let start = 0, page = 0;
+    while (start < total - 1) {
+      let cut = Math.max(...breaks.filter(x => x > start + 40 && x <= start + pageH), 0); if (!cut || total - start <= pageH) cut = Math.min(total, start + pageH);
+      const slice = document.createElement('canvas'); slice.width = canvas.width; slice.height = Math.ceil((cut - start) * 2);
+      slice.getContext('2d').drawImage(canvas, 0, start * 2, canvas.width, slice.height, 0, 0, canvas.width, slice.height);
+      if (page++) pdf.addPage(); pdf.addImage(slice.toDataURL('image/jpeg', .92), 'JPEG', 0, 24, pw, (cut - start) * k);
+      pdf.setFontSize(8); pdf.setTextColor(140); pdf.text(`${page}`, pw - 30, pdf.internal.pageSize.getHeight() - 16);
+      start = cut;
+    }
+    await saveFile(pdf.output('blob'), fileBase() + '.pdf'); st.className = 'status'; st.textContent = 'PDF ready.';
+  } catch (e) { console.error(e); st.className = 'status'; st.textContent = 'Couldn’t build the PDF. You need signal the first time.'; }
+  finally { box.remove(); }
+}
+
+/* ---------- sheets ---------- */
+function openSheet(html, mount) {
+  closeSheet(); const r = $('#sheetroot'); r.innerHTML = `<div class="scrim" id="scrim"><div class="sheet" role="dialog" aria-modal="true">${html}</div></div>`;
+  const sc = $('#scrim'); sc.addEventListener('mousedown', e => { if (e.target === sc) closeSheet(); }); document.body.style.overflow = 'hidden';
+  hydrateImgs(r); mount && mount(r.querySelector('.sheet'));
+}
+function closeSheet() { $('#sheetroot').innerHTML = ''; document.body.style.overflow = ''; }
+addEventListener('keydown', e => { if (e.key === 'Escape' && $('#scrim')) closeSheet(); });
+
+/* ---------- clicks ---------- */
+document.addEventListener('change', e => {
+  const sc = e.target.closest?.('input[data-scan]'); if (!sc) return; const fl = sc.files[0]; sc.value = ''; if (fl) addBookingsInTrip(sc.dataset.scan, fl);
+});
+document.addEventListener('click', async e => {
+  const nb = e.target.closest('[data-tab]'); if (nb && S.view === 'trip') { const t = nb.dataset.tab; if (t === 'log') { S.edit = null; S.back = null; } setTab(t); return; }
+  const a = e.target.closest('[data-act]'); if (!a) return; const act = a.dataset.act; const t = S.trip;
+  if (act === 'close') { e.preventDefault(); closeSheet(); }
+  else if (act === 'home') { stopTrip(); S.tripId = null; S.trip = null; S.view = 'home'; render(); scrollTo(0, 0); }
+  else if (act === 'pick') { if (!ls.get('tt-tab', '') || ls.get('tt-tab') === 'trip') S.tab = 'overview'; openTrip(a.dataset.id); }
+  else if (act === 'create') {
+    if (ls.get('tt-creator', false) || await S.store.isCreator()) { ls.set('tt-creator', true); startWizard(); return; }
+    openSheet(`<form class="form" id="cf"><h2>Creator code</h2><p class="muted small" style="margin:0">Creating trips is limited to people with the creator code, so strangers can’t use this app. You only need to enter it once on this phone.</p><label>Creator code<input name="code" autocomplete="off"></label><p class="err" id="cerr"></p><div class="actions"><span class="sp"></span><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary" id="cgo">Unlock</button></div></form>`, sh => {
+      sh.querySelector('#cf').onsubmit = async ev => {
+        ev.preventDefault(); const code = ev.target.elements.code.value.trim(); if (!code) return; const b = sh.querySelector('#cgo'); b.disabled = true;
+        try { await S.store.becomeCreator(code); ls.set('tt-creator', true); closeSheet(); startWizard(); }
+        catch (x) { b.disabled = false; sh.querySelector('#cerr').textContent = x?.code === 'permission-denied' ? 'That code isn’t right.' : 'Couldn’t check the code. Check your signal.'; }
+      };
+    });
+  }
+  else if (act === 'join') joinSheet('');
+  else if (act === 'forget') {
+    const id = a.dataset.id; const e2 = S.trips.find(x => x.id === id); if (e2?.state === 'pending') S.store.cancelRequest(id);
+    S.reqSubs[id]?.(); delete S.reqSubs[id]; S.trips = S.trips.filter(x => x.id !== id); saveTrips();
+    if (S.tripId === id) { stopTrip(); S.tripId = null; S.trip = null; S.view = 'home'; } render(); toast('Removed from this phone');
+  }
+  else if (act === 'share') {
+    const url = inviteLink(t.id); const text = `Join "${t.name}" on Trip Tab to log trip spending. I’ll send the password separately.`;
+    if (navigator.share) { try { await navigator.share({ title: 'Trip Tab', text, url }); } catch (x) { } }
+    else { try { await navigator.clipboard.writeText(text + ' ' + url); toast('Invite link copied'); } catch (x) { toast('Copy the link above'); } }
+  }
+  else if (act === 'copycode') { try { await navigator.clipboard.writeText(t.id); toast('Trip code copied'); } catch (x) { toast(t.id); } }
+  else if (act === 'showpw') {
+    if (!S.pw) { try { S.pw = await S.store.getPw(t.id); render(); } catch (x) { toast('Couldn’t load the password. Check your signal.'); } return; }
+    openSheet(`<form class="form" id="pf"><h2>Change trip password</h2><p class="muted small" style="margin:0">People already in the trip stay in. Only new requests need the new password.</p><label>New password<input name="pw" value="${esc(S.pw)}" maxlength="30" autocomplete="off"></label><p class="err" id="perr"></p><div class="actions"><span class="sp"></span><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary">Save</button></div></form>`, sh => {
+      sh.querySelector('#pf').onsubmit = ev => { ev.preventDefault(); const v = ev.target.elements.pw.value.trim(); if (v.length < 4) { sh.querySelector('#perr').textContent = 'At least 4 characters.'; return; } S.store.setPw(t.id, v); S.pw = v; closeSheet(); render(); toast('Password changed'); };
+    });
+  }
+  else if (act === 'approve') { const r = S.requests.find(x => x.uid === a.dataset.u); if (r) approveSheet(r); }
+  else if (act === 'decline') { S.store.setRequest(t.id, a.dataset.u, 'declined'); toast('Request declined'); }
+  else if (act === 'kick') kick(a.dataset.id);
+  else if (act === 'rename' || act === 'addperson') {
+    const m = act === 'rename' ? members().find(x => x.id === a.dataset.id) : null;
+    openSheet(`<form class="form" id="nf"><h2>${m ? 'Rename' : 'Add someone without the app'}</h2>${m ? '' : '<p class="muted small" style="margin:0">For someone who won’t use the app, e.g. a parent. Others log what they pay and owe.</p>'}<label>Name<input name="n" value="${esc(m?.name || '')}" maxlength="40"></label><div class="actions"><span class="sp"></span><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary">Save</button></div></form>`, sh => {
+      sh.querySelector('#nf').onsubmit = ev => {
+        ev.preventDefault(); const n = ev.target.elements.n.value.trim(); if (!n) return;
+        const mem = m ? members().map(x => x.id === m.id ? { ...x, name: n } : x) : [...members(), { id: 'p' + uid(), name: n, uid: null }];
+        if (!m && active().length >= t.pax) { toast('The trip is full'); return; }
+        S.store.updTrip(t.id, { members: mem }); closeSheet();
+      };
+    });
+  }
+  else if (act === 'tripedit') tripEditSheet();
+  else if (act === 'deltrip') {
+    openSheet(`<div class="form"><h2>Delete “${esc(t.name)}”?</h2><p style="margin:0">Every entry, receipt and booking is deleted for everyone. Download a PDF or Excel copy first if you want a record.</p><div class="actions"><span class="sp"></span><button class="btn" data-act="close">Keep</button><button class="btn danger" id="dgo">Delete for everyone</button></div></div>`, sh => {
+      sh.querySelector('#dgo').onclick = async () => { const id = t.id; const its = S.items, rq = S.requests; stopTrip(); closeSheet(); try { await S.store.deleteTrip(id, its, rq); } catch (x) { } S.trips = S.trips.filter(x => x.id !== id); saveTrips(); S.tripId = null; S.trip = null; S.view = 'home'; render(); toast('Trip deleted'); };
+    });
+  }
+  else if (act === 'pdf') exportPDF($('#expst'));
+  else if (act === 'xlsx') exportExcel($('#expst'));
+  else if (act === 'addbk') bookingSheet(a.dataset.k, {}, null, d => saveBooking(d));
+  else if (act === 'flight' || act === 'hotel') { const it = S.items.find(i => i.id === a.dataset.id); if (it) (act === 'flight' ? flightSheet : hotelSheet)(it); }
+  else if (act === 'edit') { const it = S.items.find(i => i.id === a.dataset.id); if (it) editItem(it); }
+  else if (act === 'payinfo') {
+    const p = S.items.find(i => i.id === a.dataset.id); if (!p) return;
+    openSheet(`<div class="form"><h2>Transfer</h2><p style="margin:0">${esc(nameOf(p.from))} paid ${esc(nameOf(p.to))} ${fmt(Number(p.amount), 'SGD')} on ${esc(dlong(p.date))}.</p><div class="actions"><button class="btn danger" id="pundo">Undo transfer</button><span class="sp"></span><button class="btn" data-act="close">Close</button></div></div>`, sh => {
+      sh.querySelector('#pundo').onclick = () => { S.store.delItem(S.tripId, p.id); closeSheet(); toast('Transfer removed'); };
+    });
+  }
+  else if (act === 'settle') {
+    const from = a.dataset.from, to = a.dataset.to, amt = Number(a.dataset.amt);
+    openSheet(`<div class="form"><h2>Record a transfer</h2><p style="margin:0">${esc(nameOf(from))} paid ${esc(nameOf(to))}</p><label>Amount in SGD<input id="pamt" inputmode="decimal" value="${amt.toFixed(2)}"></label><p class="err" id="perr"></p><div class="actions"><span class="sp"></span><button class="btn" data-act="close">Cancel</button><button class="btn primary" id="psave">Record</button></div></div>`, sh => {
+      sh.querySelector('#psave').onclick = () => { const v = num(sh.querySelector('#pamt').value); if (!(v > 0)) { sh.querySelector('#perr').textContent = 'Enter an amount.'; return; } S.store.setItem(S.tripId, null, { cat: 'payment', from, to, amount: r2(v), cur: 'SGD', date: today(), by: myId(), at: Date.now() }); closeSheet(); toast('Transfer recorded'); };
+    });
+  }
+  else if (act === 'copysum') { const s = summaryText(); try { await navigator.clipboard.writeText(s); toast('Summary copied'); } catch (x) { openSheet(`<div class="form"><h2>Summary</h2><textarea rows="12" readonly>${esc(s)}</textarea><div class="actions"><span class="sp"></span><button class="btn" data-act="close">Close</button></div></div>`); } }
+  else if (act === 'sharesum') { const s = summaryText(); if (navigator.share) { try { await navigator.share({ title: t.name, text: s }); } catch (x) { } } else { try { await navigator.clipboard.writeText(s); toast('Summary copied'); } catch (x) { } } }
+});
+
+/* ================= start ================= */
+addEventListener('offline', () => toast('Offline: entries save on this phone and sync later'));
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
+(async () => {
+  render();
+  try {
+    if (window.__TT_STORE) S.store = window.__TT_STORE; // used by automated tests
+    else if (!firebaseConfig.apiKey || !firebaseConfig.projectId) { S.configMissing = true; render(); return; }
+    else S.store = await firebaseStore(firebaseConfig);
+  } catch (e) { console.error(e); S.failed = e?.code === 'auth/operation-not-allowed' ? 'Anonymous sign-in is off. Turn it on in Firebase → Authentication → Sign-in method.' : 'Check your signal and try again.'; render(); return; }
+  S.uid = S.store.uid; S.ready = true; watchPending();
+  const join = new URLSearchParams(location.search).get('join');
+  if (join) { history.replaceState(null, '', location.pathname); if (S.trips.some(t => t.id === join && t.state === 'member')) { openTrip(join); return; } S.view = 'home'; render(); joinSheet(join); return; }
+  const last = ls.get('tt-last', null);
+  if (last && S.trips.some(t => t.id === last && t.state === 'member')) openTrip(last); else { S.view = 'home'; render(); }
+})();

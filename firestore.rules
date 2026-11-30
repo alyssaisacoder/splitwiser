@@ -1,0 +1,63 @@
+rules_version = '2';
+// Trip Tab security rules.
+// - Only people the trip creator has approved can see or change a trip.
+// - Joining needs the trip password AND the creator's approval.
+// - The creator can't approve more people than the trip's head count.
+// - Only phones unlocked with your creator code can create trips.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function tripDoc(t) { return get(/databases/$(database)/documents/trips/$(t)).data; }
+    function isOwner(t) { return signedIn() && tripDoc(t).owner == request.auth.uid; }
+    function isMember(t) { return signedIn() && request.auth.uid in tripDoc(t).memberUids; }
+
+    // App settings (the creator code). Only editable in the Firebase console.
+    match /config/{d} { allow read, write: if false; }
+    // Phones allowed to create trips: unlocked once with the creator code.
+    match /creators/{u} {
+      allow get: if signedIn() && request.auth.uid == u;
+      allow create: if signedIn() && request.auth.uid == u
+        && request.resource.data.keys().hasOnly(['code', 'at'])
+        && request.resource.data.code == get(/databases/$(database)/documents/config/app).data.creatorCode;
+      allow list, update, delete: if false;
+    }
+
+    match /trips/{t} {
+      allow create: if signedIn()
+        && exists(/databases/$(database)/documents/creators/$(request.auth.uid))
+        && request.resource.data.owner == request.auth.uid
+        && request.resource.data.memberUids == [request.auth.uid]
+        && request.resource.data.pax is int && request.resource.data.pax >= 1 && request.resource.data.pax <= 50;
+      allow get: if signedIn() && request.auth.uid in resource.data.memberUids;
+      allow list: if false;
+      allow delete: if signedIn() && resource.data.owner == request.auth.uid;
+      allow update: if signedIn() && (
+        (resource.data.owner == request.auth.uid
+          && request.resource.data.owner == resource.data.owner
+          && request.auth.uid in request.resource.data.memberUids
+          && request.resource.data.memberUids.size() <= request.resource.data.pax)
+        || (request.auth.uid in resource.data.memberUids
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rates']))
+      );
+
+      // Trip password: only the creator can see or change it.
+      match /private/{d} { allow read, write: if isOwner(t); }
+      // Trip name shown on the join screen.
+      match /public/{d} { allow get: if signedIn(); allow write: if isOwner(t); }
+      // Join requests: one per person (their own id). Created only with the right password.
+      match /requests/{uid} {
+        allow create: if signedIn() && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['name', 'pw', 'at', 'status'])
+          && request.resource.data.status == 'pending'
+          && request.resource.data.name is string && request.resource.data.name.size() <= 40
+          && request.resource.data.pw == get(/databases/$(database)/documents/trips/$(t)/private/join).data.pw;
+        allow get: if signedIn() && (request.auth.uid == uid || isOwner(t));
+        allow list, update: if isOwner(t);
+        allow delete: if signedIn() && (request.auth.uid == uid || isOwner(t));
+      }
+      // Expenses, bookings and their photos: approved members only.
+      match /items/{id} { allow read, write: if isMember(t); }
+      match /imgs/{id} { allow read, write: if isMember(t); }
+    }
+  }
+}
