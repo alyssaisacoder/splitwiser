@@ -1,5 +1,5 @@
 // Keeps the app opening without signal. Trip data itself is cached by Firebase on each phone.
-const CACHE = 'splitwiser-v11';
+const CACHE = 'splitwiser-v12';
 const SHELL = ['./', './index.html', './style.css', './app.js', './config.js', './data.js', './manifest.webmanifest', './icons/icon-192.png', './icons/apple-touch-icon.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
