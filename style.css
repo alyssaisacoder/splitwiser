@@ -185,3 +185,10 @@ h3.fh{margin:6px 0 0;font-size:15px}
 p.confirm{display:block}
 .confirm input{margin:2px 0 0;padding:0;flex:none;width:20px;height:20px;min-height:0;accent-color:var(--red)}
 .confirm{text-align:left;font-weight:600}
+
+/* Every tab starts at the same height, and trip pages are always at least a screen tall,
+   so switching tabs doesn't make the page (or the phone's browser bars) jump. */
+html{scrollbar-gutter:stable}
+#main>.pad{padding-top:16px}
+#main>.pad>:first-child{margin-top:0}
+body.hasnav #main{min-height:100svh}
