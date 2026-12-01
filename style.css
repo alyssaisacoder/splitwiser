@@ -180,7 +180,8 @@ a.btn{color:inherit}
 .filechip .x2{position:static;background:var(--ink);color:var(--bg);flex:none}
 h3.fh{margin:6px 0 0;font-size:15px}
 
-.confirm{display:flex;gap:10px;align-items:flex-start;margin:14px 0 0;padding:12px;border-radius:12px;background:#fff4ef;border:1px solid #f3c7b8;font-size:14px;line-height:1.4}
+.confirm{display:flex;gap:10px;align-items:flex-start;margin:14px 0 0;padding:12px;border-radius:12px;background:light-dark(#fff4ef,#2a1a16);color:var(--ink);border:1px solid light-dark(#f3c7b8,#5a2f25);font-size:15px;line-height:1.4;cursor:pointer}
+.confirm.ok{border-color:light-dark(#9bd3b0,#2f6b46);background:light-dark(#effaf3,#14261b)}
 p.confirm{display:block}
 .confirm input{margin:2px 0 0;padding:0;flex:none;width:20px;height:20px;min-height:0;accent-color:var(--red)}
 .confirm{text-align:left;font-weight:600}
