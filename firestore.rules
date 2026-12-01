@@ -4,12 +4,30 @@ rules_version = '2';
 // - Joining needs the trip password AND the creator's approval.
 // - The creator can't approve more people than the trip's head count.
 // - Only phones unlocked with your creator code can create trips.
+// - Photos/PDFs: visible to the trip's members until 1 year after the trip ends; deletable by the uploader or creator.
+// - Only real JPG photos and PDFs can be stored, and no web links in names, notes or bookings.
+// - Flights can only be added, changed or removed by the trip creator (as can the dates and head count).
+// - Every other entry can only be changed or deleted by the person who logged it, or the trip creator.
 service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() { return request.auth != null; }
     function tripDoc(t) { return get(/databases/$(database)/documents/trips/$(t)).data; }
     function isOwner(t) { return signedIn() && tripDoc(t).owner == request.auth.uid; }
     function isMember(t) { return signedIn() && request.auth.uid in tripDoc(t).memberUids; }
+    // No web links (http://, www., or site.com/page) in text.
+    function noLink(v) { return !(v is string) || !v.matches('(?is).*([a-z][a-z0-9+.-]*://|www[.]|[a-z0-9-]+[.][a-z]{2,}/).*'); }
+    function textOk(d) {
+      let x = d.get('details', {}) == null ? {} : d.get('details', {});
+      return noLink(d.get('title', '')) && noLink(d.get('notes', '')) && short(d.get('title', ''), 200) && short(d.get('notes', ''), 2000)
+        && x is map && noLink(x.get('address', '')) && noLink(x.get('ref', '')) && noLink(x.get('pnr', '')) && noLink(x.get('from', '')) && noLink(x.get('to', ''))
+        && noLink(x.get('fromName', '')) && noLink(x.get('toName', '')) && noLink(x.get('airline', '')) && noLink(x.get('room', '')) && noLink(x.get('phone', ''))
+        && noLink(x.get('seats', '')) && noLink(x.get('gate', '')) && noLink(x.get('flightNo', ''));
+    }
+    function short(v, n) { return !(v is string) || v.size() <= n; }
+    function isFlight(d) { return d.get('cat', '') == 'flight'; }
+    function mine(d) { return d.get('byUid', '') == request.auth.uid; }
+    // Files stay open until filesUntil (1 year after the trip ends); trips without an end date don't expire.
+    function filesOpen(t) { let u = tripDoc(t).get('filesUntil', null); return u == null || request.time.toMillis() < u; }
 
     // App settings (the creator code). Only editable in the Firebase console.
     match /config/{d} { allow read, write: if false; }
@@ -49,15 +67,39 @@ service cloud.firestore {
         allow create: if signedIn() && request.auth.uid == uid
           && request.resource.data.keys().hasOnly(['name', 'pw', 'at', 'status'])
           && request.resource.data.status == 'pending'
-          && request.resource.data.name is string && request.resource.data.name.size() <= 40
+          && request.resource.data.name is string && request.resource.data.name.size() <= 40 && noLink(request.resource.data.name)
           && request.resource.data.pw == get(/databases/$(database)/documents/trips/$(t)/private/join).data.pw;
         allow get: if signedIn() && (request.auth.uid == uid || isOwner(t));
         allow list, update: if isOwner(t);
         allow delete: if signedIn() && (request.auth.uid == uid || isOwner(t));
       }
-      // Expenses, bookings and their photos: approved members only.
-      match /items/{id} { allow read, write: if isMember(t); }
-      match /imgs/{id} { allow read, write: if isMember(t); }
+      // Expenses, bookings and transfers: every approved member can see them. Each one is locked to the person
+      // who logged it (byUid) plus the trip creator. Flights: only the trip creator can add, change or remove them.
+      match /items/{id} {
+        allow read: if isMember(t);
+        allow create: if isMember(t) && textOk(request.resource.data) && mine(request.resource.data) && (isOwner(t) || !isFlight(request.resource.data));
+        allow update: if isMember(t) && textOk(request.resource.data)
+          && (isOwner(t) || (!isFlight(resource.data) && !isFlight(request.resource.data) && mine(resource.data) && mine(request.resource.data)));
+        allow delete: if isMember(t) && (isOwner(t) || (!isFlight(resource.data) && mine(resource.data)));
+      }
+      // Receipt photos and PDF tickets: approved members can open them until 1 year after the
+      // trip ends (filesUntil); after that only the creator can (to download or delete them).
+      // Each file records who added it; only that person or the trip creator can delete it.
+      match /imgs/{id} {
+        allow read: if isOwner(t) || (isMember(t) && filesOpen(t));
+        // Only genuine JPG photos or PDFs (first part), or plain base64 continuation parts of a large PDF.
+        allow create: if isMember(t) && request.resource.data.by == request.auth.uid && filesOpen(t)
+          && request.resource.data.d is string && request.resource.data.d.size() <= 700000
+          && ((request.resource.data.keys().hasOnly(['d', 'mime', 'name', 'parts', 'at', 'by'])
+                && request.resource.data.name is string && request.resource.data.name.size() <= 80
+                && request.resource.data.parts is int && request.resource.data.parts >= 1 && request.resource.data.parts <= 12
+                && ((request.resource.data.mime == 'image/jpeg' && request.resource.data.d.matches('data:image/jpeg;base64,/9j/[A-Za-z0-9+/=]*'))
+                  || (request.resource.data.mime == 'application/pdf' && request.resource.data.d.matches('data:application/pdf;base64,JVBERi[A-Za-z0-9+/=]*'))))
+            || (request.resource.data.keys().hasOnly(['d', 'at', 'by']) && id.matches('[A-Za-z0-9]{20}-([1-9]|1[01])')
+                && request.resource.data.d.matches('[A-Za-z0-9+/=]*')));
+        allow delete: if isOwner(t) || (isMember(t) && resource.data.by == request.auth.uid);
+        allow update: if false;
+      }
     }
   }
 }

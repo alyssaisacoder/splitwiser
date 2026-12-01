@@ -9,11 +9,21 @@ A phone app for group trips: log what everyone spends in any currency, keep flig
 
 ## How it works
 - **Start page**: pick one of your trips, create a new one, or join one.
-- **Create a trip** in 5 steps: name and dates; countries (sets the currencies, with today's rates you can edit); number of people, your name and a trip password; flights; hotels. Flights and hotels can be read from a booking screenshot or typed in.
+- **Create a trip** in 6 steps (the last one is a check-and-confirm screen): name and dates; countries (sets the currencies, with today's rates you can edit); number of people, your name and a trip password; flights; hotels. Flights and hotels can be read from a booking screenshot or typed in.
 - **Joining**: friends need the invite link (or trip code) **and** the trip password. The creator then approves each person. The trip can't have more people than the number the creator set. The creator can remove people and add people who don't use the app.
 - **Tabs inside a trip**: Overview (flights, hotels, total spent, check-in and seat reminders), Statement (every entry by day with a running total), Log (add spending; read a receipt photo), Owes (who pays whom in SGD), People (invite, approve, remove, trip settings, PDF and Excel export for the creator).
 - Tap a flight for terminals, gate, booking number and airline code, check-in and seat checkboxes, a live-status link, and an "Add to calendar" file with reminders 24 hours and 3 hours before.
-- Receipts and booking screenshots are stored inside their trip and only that trip's members can see them.
+- Tap any flight, hotel or train to see its details and open its tickets: photos, screenshots and PDFs (up to 5 MB each, up to 8 per entry).
+- Receipts, screenshots and PDF tickets are stored inside their trip and only that trip's members can see them. Everyone in the trip can open them until 1 year after the trip's end date; after that the database rules hide them and the app deletes them the next time the creator opens it. Only the person who added a file, or the trip creator, can delete it. The creator can download all of a trip's files as a .zip, delete a trip's files, or delete files across all their trips. PDF and Excel exports are saved on the phone, never uploaded.
+
+## Security
+- Only people the creator approves can open a trip. Joining needs the invite link, the trip password (chosen by the creator, at least 6 characters) and the creator's approval. The head count can't be exceeded.
+- Only the creator can set or change the flights, the trip dates and the head count (with a confirm step). Everyone in the trip can add hotels, trains, spending and transfers; each entry can then only be changed or deleted by the person who logged it, or by the creator (enforced by the database rules too).
+- Seat and check-in ticks are personal and stay on each phone.
+- No web links can be saved anywhere: they're removed from text as it's typed, again before saving, and the database rules reject them.
+- Only real JPG photos and PDFs can be stored (checked on the phone and by the database rules); anything else is refused and never opened.
+- The page only loads code from itself, Firebase (Google) and jsDelivr (with fingerprint checks on the add-on libraries), and refuses to run inside another website.
+- It's a web app, so it can't reach anything else on the phone: no contacts, passwords, messages or location. Photos and files are only read when someone picks, pastes or drops them in.
 
 ## Setup
 1. Create a Firebase project. Turn on Firestore (production mode) and **Anonymous** sign-in.

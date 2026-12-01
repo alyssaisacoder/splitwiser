@@ -15,6 +15,9 @@ const DETAILS = {
   transport: [['from', 'From'], ['to', 'To'], ['depart', 'Departs', 'datetime-local'], ['ref', 'Booking ref']],
   stay: [['checkIn', 'Check-in', 'date'], ['checkOut', 'Check-out', 'date'], ['address', 'Address'], ['ref', 'Reservation no.'], ['room', 'Room'], ['phone', 'Hotel phone']]
 };
+const KEEP_FILES_DAYS = 365; // photos and PDFs are deleted this many days after the trip's end date
+const filesUntilFor = end => isDate(end) ? Date.parse(end + 'T23:59:59+08:00') + KEEP_FILES_DAYS * 864e5 : null;
+const filesExpired = t => !!t?.filesUntil && Date.now() > t.filesUntil;
 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const $ = s => document.querySelector(s);
@@ -47,13 +50,40 @@ const num = v => { if (v == null || v === '') return null; const n = Number(Stri
 let toastT;
 function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 2800); }
 const httpsOnly = u => /^https:\/\//.test(u) ? u : '#';
+// No links anywhere in Splitwiser: web addresses are removed from anything typed, pasted or read from a screenshot,
+// and every piece of text is shown as plain text (never clickable).
+const LINK_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|www\.)\S*|(?:[a-z0-9-]+\.)+[a-z]{2,}\/\S*/gi; // same test as the database rules
+const hasLink = v => typeof v === 'string' && new RegExp(LINK_RE.source, 'i').test(v);
+const stripLinks = v => String(v).replace(LINK_RE, '').replace(/[ \t]{2,}/g, ' ').trim();
+function cleanLinks(v) {
+  if (typeof v === 'string') return hasLink(v) ? stripLinks(v) : v;
+  if (Array.isArray(v)) return v.map(cleanLinks);
+  if (v && typeof v === 'object' && !(v instanceof Blob)) { const o = {}; for (const k in v) o[k] = cleanLinks(v[k]); return o; }
+  return v;
+}
+// Every save goes through here, so links can't be stored even if they slip past the input check.
+function guardStore(st) {
+  const w = (fn, idx) => fn && ((...a) => { for (const i of idx) a[i] = cleanLinks(a[i]); return fn.apply(st, a); });
+  // every entry records who logged it (their sign-in id), which the database rules use to lock it to them
+  const stamp = fn => fn && ((t, id, d) => fn(t, id, { ...d, byUid: d?.byUid || st.uid }));
+  return Object.assign({}, st, { setItem: w(stamp(st.setItem), [2]), updItem: w(st.updItem, [2]), createTrip: w(st.createTrip, [1, 3]), updTrip: w(st.updTrip, [1]), setInfo: w(st.setInfo, [1]), requestJoin: w(st.requestJoin, [1]) });
+}
+// Seat and check-in ticks are personal: kept on each person's own phone.
+const myFl = id => (ls.get('tt-fl-' + S.tripId, {}) || {})[id] || {};
+function setMyFl(id, p) { const all = ls.get('tt-fl-' + S.tripId, {}) || {}; all[id] = { ...(all[id] || {}), ...p }; ls.set('tt-fl-' + S.tripId, all); }
+// Each entry can only be changed or deleted by the person who logged it, or by the trip creator.
+// Flights (and the trip's dates and head count) can only be set or changed by the trip creator.
+const canEditItem = it => isOwner() || (it?.cat !== 'flight' && !!it?.byUid && it.byUid === S.uid);
+const loggedBy = it => members().find(m => m.uid && m.uid === it?.byUid)?.name || (it?.by ? nameOf(it.by) : 'someone');
+const lockNote = it => `<p class="small muted" style="margin:0">Added by ${esc(loggedBy(it))}. Only they or the trip creator can change it.</p>`;
+function newPassword() { const a = 'abcdefghjkmnpqrstuvwxyz23456789'; const r = crypto.getRandomValues(new Uint8Array(8)); return [...r].map(x => a[x % a.length]).join(''); }
 
 /* ================= state ================= */
 const S = {
   store: null, uid: null, ready: false, view: 'home',
   trips: ls.get('tt-trips2', []), tripId: null, trip: null, items: [], itemsLoaded: false, requests: [],
   tab: ls.get('tt-tab', 'overview'), showSGD: true,
-  edit: null, back: null, stmt: { who: '', cat: '', q: '', newest: true }, unsub: [], reqSubs: {}, imgCache: {}, wiz: null, pw: null
+  wiping: {}, edit: null, back: null, stmt: { who: '', cat: '', q: '', newest: true }, unsub: [], reqSubs: {}, imgCache: {}, wiz: null, pw: null
 };
 const members = () => S.trip?.members || [];
 const active = () => members().filter(m => !m.left);
@@ -201,12 +231,15 @@ export function parseHotel(raw) {
   return { title: name.slice(0, 80), checkIn, checkOut, ref, address };
 }
 let tessLoad = null;
-function loadScript(src, globalName) {
-  if (window[globalName]) return Promise.resolve(window[globalName]);
-  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = () => res(window[globalName]); s.onerror = () => rej(new Error('load ' + src)); document.head.appendChild(s); });
+// Add-on libraries (receipt reading, Excel, PDF, zip) load only when needed, from one CDN, and only if their
+// fingerprint matches the exact published version: a tampered copy is refused by the browser.
+const LIBS = {tess: ['https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js', 'sha384-GJqSu7vueQ9qN0E9yLPb3Wtpd7OrgK8KmYzC8T1IysG1bcvxvIO4qtYR/D3A991F'],xlsx: ['https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js', 'sha384-vtjasyidUo0kW94K5MXDXntzOJpQgBKXmE7e2Ga4LG0skTTLeBi97eFAXsqewJjw'],zip: ['https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js', 'sha384-+mbV2IY1Zk/X1p/nWllGySJSUN8uMs+gUAN10Or95UBH0fpj6GfKgPmgC5EXieXG'],h2c: ['https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js', 'sha384-ZZ1pncU3bQe8y31yfZdMFdSpttDoPmOZg2wguVK9almUodir1PghgT0eY7Mrty8H'],jspdf: ['https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js', 'sha384-JcnsjUPPylna1s1fvi1u12X5qjY5OL56iySh75FdtrwhO/SWXgMjoVqcKyIIWOLk']};
+function loadScript(lib, globalName) {
+  if (window[globalName]) return Promise.resolve(window[globalName]); const [src, sri] = LIBS[lib];
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.integrity = sri; s.crossOrigin = 'anonymous'; s.referrerPolicy = 'no-referrer'; s.onload = () => res(window[globalName]); s.onerror = () => rej(new Error('load ' + src)); document.head.appendChild(s); });
 }
 async function readImage(blob, lang, onProgress) {
-  const T = await (tessLoad ||= loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js', 'Tesseract').catch(e => { tessLoad = null; throw e; }));
+  const T = await (tessLoad ||= loadScript('tess', 'Tesseract').catch(e => { tessLoad = null; throw e; }));
   const w = await T.createWorker(lang, 1, { logger: m => { if (m.status === 'recognizing text') onProgress(Math.round(m.progress * 100)); } });
   try { const { data } = await w.recognize(blob); return data.text || ''; } finally { w.terminate(); }
 }
@@ -239,13 +272,100 @@ async function shrink(file, max, q) {
 }
 const blobURL = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(b); });
 async function imageForStore(blob) {
-  for (const [mx, q] of [[1400, .7], [1100, .6], [850, .5]]) { const u = await blobURL(await shrink(blob, mx, q)); if (u.length < 700000) return u; }
+  for (const [mx, q] of [[1400, .7], [1100, .6], [850, .5]]) { const u = await blobURL(await shrink(blob, mx, q)); if (!u.startsWith('data:image/jpeg;base64,')) return null; if (u.length < 700000) return u; }
   return null;
+}
+const MAX_PDF = 5 * 1024 * 1024;
+const isPdfFile = f => /pdf$/i.test(f.type || '') || /\.pdf$/i.test(f.name || '');
+// Every entry can carry photos and PDFs. Older entries used a single `img` id.
+function filesOf(it) {
+  const fs = Array.isArray(it?.files) ? it.files.filter(f => f && f.id) : [];
+  if (it?.img && !fs.some(f => f.id === it.img)) fs.unshift({ id: it.img, mime: 'image/jpeg', name: 'Photo', parts: 1 });
+  return fs;
+}
+const canDelFile = f => isOwner() || (!!f?.by && f.by === S.uid);
+const fileCount = it => filesOf(it).length + (it?.pend || []).length;
+// Only real photos (re-drawn as JPG on the phone) and real PDFs (checked by their first bytes) are accepted.
+const okFileType = f => /^image\//.test(f?.type || '') && !/svg/i.test(f.type) || isPdfFile(f);
+async function pendFrom(fl) {
+  if (isPdfFile(fl)) {
+    let head = ''; try { head = String.fromCharCode(...new Uint8Array(await fl.slice(0, 5).arrayBuffer())); } catch (e) { }
+    return head === '%PDF-' ? { blob: new Blob([fl], { type: 'application/pdf' }), name: fl.name || 'Document.pdf', mime: 'application/pdf' } : null;
+  }
+  if (!okFileType(fl)) return null;
+  const b = await shrink(fl, 1800, .85); return b && b !== fl && b.type === 'image/jpeg' ? { blob: b, name: fl.name || 'Photo', mime: 'image/jpeg' } : null;
+}
+async function storeFiles(tid, pend) {
+  const out = [];
+  for (const p of pend || []) {
+    let data, mime = p.mime;
+    if (mime === 'application/pdf') { if (p.blob.size > MAX_PDF) { toast(`${p.name} is over 5 MB, so it wasn’t saved.`); continue; } data = await blobURL(new Blob([p.blob], { type: 'application/pdf' })); if (!data.startsWith('data:application/pdf;base64,')) continue; }
+    else { data = await imageForStore(p.blob); mime = 'image/jpeg'; if (!data) continue; }
+    out.push(S.store.putFile(tid, { data, mime, name: p.name }));
+  }
+  return out;
+}
+// Turns a stored file back into a photo or PDF. Anything that isn't a genuine JPG or PDF is refused,
+// so a file disguised as a ticket can never run inside Splitwiser.
+function dataToBlob(u, want) {
+  const m = /^data:(image\/jpeg|application\/pdf);base64,([A-Za-z0-9+/=]*)$/.exec(typeof u === 'string' ? u : ''); if (!m || (want && m[1] !== want)) return null;
+  let bin; try { bin = atob(m[2]); } catch (e) { return null; }
+  const a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+  const real = m[1] === 'application/pdf' ? bin.startsWith('%PDF-') : a[0] === 0xFF && a[1] === 0xD8;
+  return real ? new Blob([a], { type: m[1] }) : null;
+}
+function openFile(meta) {
+  const pdf = meta.mime === 'application/pdf';
+  openSheet(`<div class="form"><h2>${esc(meta.name || (pdf ? 'PDF' : 'Photo'))}</h2><p class="status busy" id="fvst" style="margin:0">Opening…</p><div id="fvbody"></div><div class="actions"><span class="sp"></span><button class="btn primary" data-act="close">Done</button></div></div>`, async sh => {
+    let d = null; try { d = await S.store.getFile(S.tripId, meta); } catch (e) { }
+    if (!sh.isConnected) return; const st = sh.querySelector('#fvst'); st.className = 'muted small';
+    if (!d) { st.textContent = 'This file was deleted (photos and files are kept for 1 year), or you need signal to open it.'; return; }
+    const blob = dataToBlob(d, pdf ? 'application/pdf' : 'image/jpeg'); if (!blob) { st.textContent = 'This file isn’t a normal photo or PDF, so it wasn’t opened.'; return; }
+    const url = URL.createObjectURL(blob); const name = (meta.name || (pdf ? 'ticket.pdf' : 'photo.jpg')).replace(/[\\/:*?"<>|]+/g, '');
+    st.textContent = '';
+    sh.querySelector('#fvbody').innerHTML = `${blob.type.startsWith('image/') ? `<img class="full" alt="${esc(name)}" src="${url}">` : `<p style="margin:0">PDF, ${Math.max(1, Math.round(blob.size / 1024))} KB</p>`}<div class="row" style="margin-top:10px"><a class="btn red" href="${url}" target="_blank" rel="noopener">${pdf ? 'Open PDF' : 'Open full size'}</a><button class="btn" id="fvsave">Save or share</button></div>`;
+    sh.querySelector('#fvsave').onclick = () => saveFile(blob, name || 'file');
+  });
+}
+function filesList(it) {
+  const fs = filesOf(it); if (!fs.length) return '';
+  return `<h3 class="fh">Tickets & files</h3><div class="files">${fs.map((f, i) => f.mime === 'application/pdf' ? `<button type="button" class="filechip" data-file="${i}"><b>PDF</b>${esc(f.name || 'Document')}</button>` : `<button type="button" class="filethumb" data-file="${i}" aria-label="Open photo"><img alt="" data-img="${esc(f.id)}"></button>`).join('')}</div>`;
+}
+function wireFiles(sh, it) { const fs = filesOf(it); sh.querySelectorAll('[data-file]').forEach(b => { b.onclick = () => openFile(fs[+b.dataset.file]); }); }
+// Pending (not yet saved) attachments editor, used in the booking form and the Log form.
+function attachEditor(el, keep, add, drop, onChange, canDel = () => true) {
+  const chip = (f, attr, src) => f.mime === 'application/pdf' ? `<span class="filechip"><b>PDF</b>${esc(f.name || 'Document')}<button type="button" class="x2" ${attr} aria-label="Remove">×</button></span>`
+    : `<span class="filethumb"><img alt="" ${src}><button type="button" class="x2" ${attr} aria-label="Remove">×</button></span>`;
+  const draw = () => {
+    el.innerHTML = `<div class="files">${keep.map((f, i) => chip(f, canDel(f) ? `data-rk="${i}"` : 'hidden', `data-img="${esc(f.id)}"`)).join('')}${add.map((p, i) => chip(p, `data-ra="${i}"`, `src="${URL.createObjectURL(p.blob)}"`)).join('')}</div>
+    ${keep.length + add.length < 8 ? `<label class="btn" style="margin-top:8px">Attach photo, screenshot or PDF<input type="file" accept="image/*,application/pdf" multiple hidden></label>` : ''}
+    <p class="muted small" style="margin:6px 0 0">Photos and PDFs (up to 5 MB) are only visible to people in this trip, and are deleted 1 year after the trip ends. Only the person who added a file, or the trip creator, can remove it.</p>`;
+    hydrateImgs(el);
+    const inp = el.querySelector('input[type=file]');
+    if (inp) inp.onchange = e => { const fs = [...e.target.files]; e.target.value = ''; addFiles(fs); };
+    S.dropTarget = { el, add: addFiles };
+  };
+  const addFiles = async list => {
+    let bad = 0;
+    for (const fl of [...list].slice(0, Math.max(0, 8 - keep.length - add.length))) {
+      if (isPdfFile(fl) && fl.size > MAX_PDF) { toast(`${fl.name} is over 5 MB. Try a smaller PDF or a screenshot.`); continue; }
+      const pb = await pendFrom(fl); if (pb) add.push(pb); else bad++;
+    }
+    if (bad) toast('Only photos and PDFs can be added.'); draw(); onChange && onChange();
+  };
+  el.onclick = e => {
+    const k = e.target.closest('[data-rk]'), a = e.target.closest('[data-ra]');
+    if (k) { drop && drop.push(keep[+k.dataset.rk]); keep.splice(+k.dataset.rk, 1); draw(); } else if (a) { add.splice(+a.dataset.ra, 1); draw(); }
+  };
+  draw(); return draw;
 }
 function hydrateImgs(root) {
   for (const el of root.querySelectorAll('img[data-img]')) {
     const id = el.dataset.img; if (S.imgCache[id]) { el.src = S.imgCache[id]; continue; }
-    S.store.getImg(S.tripId, id).then(d => { if (typeof d === 'string' && d.startsWith('data:image/')) { S.imgCache[id] = d; el.src = d; } }).catch(() => { });
+    S.store.getImg(S.tripId, id).then(d => {
+      if (typeof d === 'string' && d.startsWith('data:image/jpeg;base64,')) { S.imgCache[id] = d; el.src = d; }
+      else if (d == null) { const n = document.createElement('p'); n.className = 'muted small'; n.textContent = 'File deleted (photos and PDFs are kept until 1 year after the trip ends).'; el.replaceWith(n); }
+    }).catch(() => { });
   }
 }
 
@@ -256,7 +376,7 @@ async function firebaseStore(cfg) {
   const app = initializeApp(cfg); const auth = A.getAuth(app);
   const user = await new Promise((res, rej) => { const un = A.onAuthStateChanged(auth, u => { if (u) { un(); res(u); } }); A.signInAnonymously(auth).catch(e => { if (!auth.currentUser) rej(e); }); });
   let db; try { db = F.initializeFirestore(app, { localCache: F.persistentLocalCache({ tabManager: F.persistentMultipleTabManager() }) }); } catch (e) { db = F.getFirestore(app); }
-  const { doc, collection, onSnapshot, setDoc, getDoc, getDocFromServer, deleteDoc, updateDoc } = F;
+  const { doc, collection, onSnapshot, setDoc, getDoc, getDocFromServer, deleteDoc, updateDoc, getDocs, query, where } = F;
   const bg = p => { p.catch(e => { console.error(e); toast(e?.code === 'permission-denied' ? 'Not allowed. Only approved people can change this trip.' : 'Couldn’t save. It will retry when you have signal.'); }); };
   const T = id => doc(db, 'trips', id);
   return {
@@ -279,7 +399,10 @@ async function firebaseStore(cfg) {
     setInfo: (id, info) => bg(setDoc(doc(db, 'trips', id, 'public', 'info'), info)),
     updTrip: (id, d) => bg(updateDoc(T(id), d)),
     async deleteTrip(id, items, reqs) {
-      for (const i of items) { await deleteDoc(doc(db, 'trips', id, 'items', i.id)).catch(() => { }); if (i.img) await deleteDoc(doc(db, 'trips', id, 'imgs', i.img)).catch(() => { }); }
+      for (const i of items) {
+        await deleteDoc(doc(db, 'trips', id, 'items', i.id)).catch(() => { });
+        for (const f of [...(i.files || []), ...(i.img ? [{ id: i.img, parts: 1 }] : [])]) for (let p = 0; p < (f.parts || 1); p++) await deleteDoc(doc(db, 'trips', id, 'imgs', p ? f.id + '-' + p : f.id)).catch(() => { });
+      }
       for (const r of reqs) await deleteDoc(doc(db, 'trips', id, 'requests', r.uid)).catch(() => { });
       await deleteDoc(doc(db, 'trips', id, 'private', 'join')).catch(() => { }); await deleteDoc(doc(db, 'trips', id, 'public', 'info')).catch(() => { });
       await deleteDoc(T(id));
@@ -287,13 +410,40 @@ async function firebaseStore(cfg) {
     setItem: (tid, id, d) => { const r = id ? doc(db, 'trips', tid, 'items', id) : doc(collection(db, 'trips', tid, 'items')); bg(setDoc(r, d)); return r.id; },
     updItem: (tid, id, d) => bg(updateDoc(doc(db, 'trips', tid, 'items', id), d)),
     delItem: (tid, id) => bg(deleteDoc(doc(db, 'trips', tid, 'items', id))),
-    putImg: (tid, d) => { const r = doc(collection(db, 'trips', tid, 'imgs')); bg(setDoc(r, { d })); return r.id; },
+    // Large files (PDFs) are split across several documents of up to 700 KB each.
+    putFile(tid, { data, mime, name }) {
+      const r = doc(collection(db, 'trips', tid, 'imgs')); const C = 700000; const parts = Math.max(1, Math.ceil(data.length / C)); const at = Date.now(); name = String(name || '').slice(0, 80);
+      bg(setDoc(r, { d: data.slice(0, C), mime, name, parts, at, by: user.uid }));
+      for (let i = 1; i < parts; i++) bg(setDoc(doc(db, 'trips', tid, 'imgs', r.id + '-' + i), { d: data.slice(i * C, (i + 1) * C), at, by: user.uid }));
+      return { id: r.id, mime, name, parts, by: user.uid };
+    },
+    async getFile(tid, m) {
+      const s = await getDoc(doc(db, 'trips', tid, 'imgs', m.id)); if (!s.exists()) return null; let d = s.data().d; const n = s.data().parts || 1;
+      for (let i = 1; i < n; i++) { const p = await getDoc(doc(db, 'trips', tid, 'imgs', m.id + '-' + i)); if (!p.exists()) return null; d += p.data().d; }
+      return d;
+    },
+    delFile(tid, m) { bg(deleteDoc(doc(db, 'trips', tid, 'imgs', m.id))); for (let i = 1; i < (m.parts || 1); i++) bg(deleteDoc(doc(db, 'trips', tid, 'imgs', m.id + '-' + i))); },
+    // Trip creator only: delete every photo/PDF in a trip and clear the references on entries.
+    async wipeFiles(tid) {
+      const f = await getDocs(collection(db, 'trips', tid, 'imgs')); for (const d of f.docs) await deleteDoc(d.ref).catch(() => { });
+      const it = await getDocs(collection(db, 'trips', tid, 'items'));
+      for (const d of it.docs) { const x = d.data(); if ((x.files && x.files.length) || x.img) await updateDoc(d.ref, { files: [], img: null }).catch(() => { }); }
+      return f.size;
+    },
+    // Clears this phone's offline copy of trip data (it re-downloads only what the person can still see).
+    clearCache: async () => { try { await F.terminate(db); await F.clearIndexedDbPersistence(db); } catch (e) { } setTimeout(() => location.reload(), 1500); },
     getImg: async (tid, id) => { const s = await getDoc(doc(db, 'trips', tid, 'imgs', id)); return s.exists() ? s.data().d : null; },
     delImg: (tid, id) => bg(deleteDoc(doc(db, 'trips', tid, 'imgs', id)))
   };
 }
 
 /* ================= opening trips ================= */
+// When someone is removed (or a trip is deleted), their phone drops its saved copy of the trip too.
+function lostAccess(id) {
+  stopTrip(); upsertTrip({ id, state: 'removed' }); S.view = 'home'; S.tripId = null; S.imgCache = {}; S.items = []; S.trip = null;
+  try { localStorage.removeItem('tt-fl-' + id); } catch (e) { }
+  render(); toast('You no longer have access to that trip.'); S.store.clearCache?.();
+}
 function stopTrip() { S.unsub.forEach(u => u()); S.unsub = []; }
 function openTrip(id) {
   stopTrip(); S.tripId = id; S.trip = null; S.items = []; S.itemsLoaded = false; S.requests = []; S.edit = null; S.pw = null;
@@ -301,11 +451,12 @@ function openTrip(id) {
   S.view = 'trip'; ls.set('tt-last', id);
   let reqSub = null;
   S.unsub.push(S.store.subTrip(id, t => {
-    if (!t || !(t.memberUids || []).includes(S.uid)) { stopTrip(); upsertTrip({ id, state: 'removed' }); S.view = 'home'; S.tripId = null; render(); toast('You no longer have access to that trip.'); return; }
-    S.trip = t; upsertTrip({ id, name: t.name, start: t.start, end: t.end, state: 'member' });
+    if (!t || !(t.memberUids || []).includes(S.uid)) { lostAccess(id); return; }
+    S.trip = t; upsertTrip({ id, name: t.name, start: t.start, end: t.end, state: 'member', own: t.owner === S.uid, filesUntil: t.filesUntil || null, filesWiped: !!t.filesWiped });
+    if (t.owner === S.uid && filesExpired(t) && !t.filesWiped && !S.wiping[id]) { S.wiping[id] = true; S.store.wipeFiles(id).then(() => S.store.updTrip(id, { filesWiped: true })).catch(() => { S.wiping[id] = false; }); }
     if (t.owner === S.uid && !reqSub) { reqSub = S.store.subRequests(id, r => { S.requests = r.filter(x => x.status === 'pending'); render(true); }); S.unsub.push(reqSub); }
     render(true);
-  }, () => { stopTrip(); upsertTrip({ id, state: 'removed' }); S.view = 'home'; S.tripId = null; render(); toast('You no longer have access to that trip.'); }));
+  }, () => lostAccess(id)));
   S.unsub.push(S.store.subItems(id, its => { S.items = its; S.itemsLoaded = true; render(true); }, () => { S.itemsLoaded = true; render(true); }));
   render(); scrollTo(0, 0);
 }
@@ -316,6 +467,13 @@ function watchPending() {
       if (r?.status === 'approved') { S.reqSubs[t.id]?.(); delete S.reqSubs[t.id]; upsertTrip({ id: t.id, state: 'member' }); toast(`You’re in: ${t.name || 'trip'} approved`); if (S.view === 'home') openTrip(t.id); }
       else if (r?.status === 'declined') { upsertTrip({ id: t.id, state: 'declined' }); if (S.view === 'home') render(); }
     });
+  }
+}
+// When the creator opens the app, delete photos/PDFs of their trips that ended over a year ago.
+function sweepExpired() {
+  for (const t of S.trips.filter(x => x.own && x.state === 'member' && x.filesUntil && Date.now() > x.filesUntil && !x.filesWiped)) {
+    if (S.wiping[t.id]) continue; S.wiping[t.id] = true;
+    S.store.wipeFiles(t.id).then(() => { S.store.updTrip(t.id, { filesWiped: true }); upsertTrip({ id: t.id, filesWiped: true }); }).catch(() => { S.wiping[t.id] = false; });
   }
 }
 function inviteLink(id) { return location.origin + location.pathname.replace(/index\.html$/, '') + '?join=' + id; }
@@ -351,10 +509,10 @@ function render(fromData) {
 }
 function header() {
   const t = S.trip;
-  if (S.view === 'wizard') return `<div class="pad"><h1>New trip</h1><p>Step ${S.wiz.step} of 5 · ${['Name and dates', 'Countries and currencies', 'Who’s going', 'Flights', 'Hotels'][S.wiz.step - 1]}</p><div class="steps">${[1, 2, 3, 4, 5].map(i => `<i class="${i <= S.wiz.step ? 'on' : ''}"></i>`).join('')}</div></div>`;
+  if (S.view === 'wizard') return `<div class="pad"><h1>New trip</h1><p>Step ${S.wiz.step} of 6 · ${['Name and dates', 'Countries and currencies', 'Who’s going', 'Flights', 'Hotels', 'Check and confirm'][S.wiz.step - 1]}</p><div class="steps">${[1, 2, 3, 4, 5, 6].map(i => `<i class="${i <= S.wiz.step ? 'on' : ''}"></i>`).join('')}</div></div>`;
   if (S.view !== 'trip' || !t) return `<div class="pad"><h1>Splitwiser</h1><p>Shared trip spending, flights and hotels in one place.</p></div>`;
   const me = myId();
-  return `<div class="pad"><div class="hrow"><div><button class="back" data-act="home">‹ All trips</button><h1>${esc(t.name)}</h1><p>${esc(drange(t.start, t.end))} · ${active().length} of ${t.pax} people${me ? ' · you are ' + esc(nameOf(me)) : ''}</p></div></div></div>`;
+  return `<div class="pad"><div class="hrow"><div><button class="back" data-act="home">‹ All trips</button><h1>${esc(t.name)}</h1><p>${esc(drange(t.start, t.end))} · ${active().length} of ${Number(t.pax) || 0} people${me ? ' · you are ' + esc(nameOf(me)) : ''}</p></div></div></div>`;
 }
 function statusView() {
   if (S.configMissing) return `<h2>Almost ready</h2><p>This copy of Splitwiser isn’t connected to a database yet. Add your Firebase settings to <b>config.js</b>.</p>`;
@@ -372,6 +530,7 @@ function homeView() {
   };
   return `<h2>Your trips</h2><div class="trips">${list.map(card).join('') || '<div class="empty">No trips yet. Create one, or join with the link and password from the trip creator.</div>'}</div>
   <div class="row" style="margin-top:14px"><button class="btn red" data-act="create">Create a trip</button><button class="btn" data-act="join">Join a trip</button></div>
+  ${S.trips.some(t => t.own && t.state === 'member') ? `<h2>Photos & files</h2><p class="small muted" style="margin:0 0 8px">Photos and PDFs in trips you created are deleted automatically 1 year after each trip ends. To download a trip’s files first, open it and go to People.</p><button class="btn danger" data-act="wipeall">Delete photos & files in all my trips</button>` : ''}
   <h2>Install on your phone</h2><p class="small muted">iPhone: open this page in Safari → Share → Add to Home Screen. Android: Chrome menu (⋮) → Install app. Open the app from your home screen before joining a trip, so you stay signed in to it.</p>`;
 }
 function joinSheet(code) {
@@ -398,7 +557,7 @@ function joinSheet(code) {
 }
 
 /* ---------- Create-trip wizard ---------- */
-function startWizard() { S.wiz = { step: 1, name: '', start: '', end: '', countries: [], rates: {}, rateNote: '', pax: 4, myName: '', pw: Math.random().toString(36).slice(2, 8), bookings: [], q: '' }; S.view = 'wizard'; render(); scrollTo(0, 0); }
+function startWizard() { S.wiz = { step: 1, name: '', start: '', end: '', countries: [], rates: {}, rateNote: '', pax: 4, myName: '', pw: newPassword(), bookings: [], q: '' }; S.view = 'wizard'; render(); scrollTo(0, 0); }
 function wizCurs() { return [...new Set(S.wiz.countries.map(c => COUNTRIES.find(x => x.c === c)?.cur).filter(Boolean))].filter(c => c !== 'SGD'); }
 function mountWizard(root) {
   const w = S.wiz; let body = '';
@@ -418,7 +577,16 @@ function mountWizard(root) {
     <div class="scan"><label class="btn red">Read screenshot<input type="file" id="wocr" accept="image/*" hidden></label><button type="button" class="btn" id="wadd">Type it in</button></div><p class="status" id="wstat" style="margin-top:8px"></p>
     <div class="bk" style="margin-top:10px">${list.map(({ b, i }) => bookingCard(b, `data-wi="${i}"`)).join('') || `<div class="empty">No ${kind === 'flight' ? 'flights' : 'hotels'} added yet.</div>`}</div>`;
   }
-  root.innerHTML = body + `<p class="err" id="werr"></p><div class="wfoot"><button class="btn" id="wback">${w.step === 1 ? 'Cancel' : 'Back'}</button><button class="btn primary" id="wnext">${w.step === 5 ? 'Create trip' : 'Next'}</button></div>`;
+  if (w.step === 6) {
+    const fl = w.bookings.filter(b => b.cat === 'flight'), ho = w.bookings.filter(b => b.cat === 'stay');
+    body = `<p class="muted small">Check everything before you create the trip. After this, only you (the creator) can change the dates, the number of people and the flights.</p>
+    <dl class="kv"><dt>Trip</dt><dd>${esc(w.name)}</dd><dt>Dates</dt><dd>${esc(drange(w.start, w.end) || 'Not set')}</dd><dt>People</dt><dd>${Number(w.pax)} including you</dd><dt>Currencies</dt><dd>${esc(['SGD', ...wizCurs()].join(', '))}</dd><dt>Trip password</dt><dd>${esc(w.pw)}</dd></dl>
+    <h2>Flights</h2><div class="bk">${fl.map(b => bookingCard(b, 'disabled')).join('') || '<div class="empty">No flights added.</div>'}</div>
+    <h2>Hotels</h2><div class="bk">${ho.map(b => bookingCard(b, 'disabled')).join('') || '<div class="empty">No hotels added.</div>'}</div>
+    <label class="confirm"><input type="checkbox" id="wok" ${w.ok ? 'checked' : ''}> I’ve checked the trip dates, number of people and flights, and they’re correct.</label>`;
+  }
+  root.innerHTML = body + `<p class="err" id="werr"></p><div class="wfoot"><button class="btn" id="wback">${w.step === 1 ? 'Cancel' : 'Back'}</button><button class="btn primary" id="wnext">${w.step === 6 ? 'Create trip' : 'Next'}</button></div>`;
+  if (w.step === 6) root.querySelector('#wok').onchange = e => { w.ok = e.target.checked; };
   const q = s => root.querySelector(s); const err = m => { q('#werr').textContent = m; };
   const keep = () => { for (const el of root.querySelectorAll('input[name]')) if (el.name in w) w[el.name] = el.value; };
   if (w.step === 2) {
@@ -441,8 +609,8 @@ function mountWizard(root) {
   if (w.step === 3) root.querySelector('.stepper').onclick = e => { const b = e.target.closest('[data-d]'); if (!b) return; w.pax = Math.max(1, Math.min(50, w.pax + +b.dataset.d)); q('#paxn').textContent = w.pax; };
   if (w.step === 4 || w.step === 5) {
     const kind = w.step === 4 ? 'flight' : 'stay';
-    q('#wadd').onclick = () => bookingSheet(kind, {}, null, d => { w.bookings.push(d); render(); });
-    root.querySelector('.bk').onclick = e => { const c = e.target.closest('[data-wi]'); if (!c) return; const i = +c.dataset.wi; bookingSheet(kind, w.bookings[i], w.bookings[i].blob, d => { w.bookings[i] = d; render(); }, () => { w.bookings.splice(i, 1); render(); }); };
+    q('#wadd').onclick = () => bookingSheet(kind, {}, d => { w.bookings.push(d); render(); });
+    root.querySelector('.bk').onclick = e => { const c = e.target.closest('[data-wi]'); if (!c) return; const i = +c.dataset.wi; bookingSheet(kind, w.bookings[i], d => { w.bookings[i] = d; render(); }, () => { w.bookings.splice(i, 1); render(); }); };
     q('#wocr').onchange = async e => {
       const fl = e.target.files[0]; e.target.value = ''; if (!fl) return;
       const got = await scanBooking(kind, fl, q('#wstat'), wizCurs()); if (S.wiz !== w) return;
@@ -454,8 +622,9 @@ function mountWizard(root) {
     keep();
     if (w.step === 1) { if (!w.name.trim()) return err('Give the trip a name.'); if (w.start && w.end && w.end < w.start) return err('The end date is before the start date.'); }
     if (w.step === 2) { for (const c of wizCurs()) if (!(w.rates[c] > 0)) return err(`Add a rate for ${c}: how many ${c} for 1 SGD.`); }
-    if (w.step === 3) { if (!w.myName.trim()) return err('Add your name.'); if (w.pw.trim().length < 4) return err('Use a password of at least 4 characters.'); }
-    if (w.step < 5) { w.step++; render(); scrollTo(0, 0); return; }
+    if (w.step === 3) { if (!w.myName.trim()) return err('Add your name.'); if (w.pw.trim().length < 6) return err('Use a password of at least 6 characters.'); if (hasLink(w.pw)) return err('The password can’t be a link.'); }
+    if (w.step < 6) { w.ok = false; w.step++; render(); scrollTo(0, 0); return; }
+    if (!w.ok) return err('Tick the box to confirm the dates, people and flights are correct.');
     const btn = q('#wnext'); btn.disabled = true; btn.textContent = 'Creating…';
     try { await createTrip(w); } catch (x) { console.error(x); btn.disabled = false; btn.textContent = 'Create trip'; err('Couldn’t create the trip. You need signal for this step. Try again.'); }
   };
@@ -463,11 +632,11 @@ function mountWizard(root) {
 async function createTrip(w) {
   const id = S.store.newId(); const me = { id: 'p' + uid(), name: w.myName.trim(), uid: S.uid };
   const rates = {}; for (const c of wizCurs()) rates[c] = w.rates[c];
-  const trip = { name: w.name.trim(), start: w.start || '', end: w.end || '', countries: w.countries, rates, pax: w.pax, owner: S.uid, memberUids: [S.uid], members: [me], at: Date.now() };
+  const trip = { name: w.name.trim(), start: w.start || '', end: w.end || '', filesUntil: filesUntilFor(w.end), countries: w.countries, rates, pax: w.pax, owner: S.uid, memberUids: [S.uid], members: [me], at: Date.now() };
   await S.store.createTrip(id, trip, w.pw.trim(), { name: trip.name, ownerName: me.name });
   for (const b of w.bookings) {
-    const { blob, ...d } = b; let img = null; if (blob) { const u = await imageForStore(blob); if (u) img = S.store.putImg(id, u); }
-    S.store.setItem(id, null, { ...d, img, by: me.id, at: Date.now() });
+    const { pend, ...d } = b; const files = await storeFiles(id, pend);
+    S.store.setItem(id, null, { ...d, files, img: null, by: me.id, at: Date.now() });
   }
   upsertTrip({ id, name: trip.name, start: trip.start, end: trip.end, state: 'member' });
   S.wiz = null; S.tab = 'trip'; ls.set('tt-tab', 'trip'); openTrip(id); toast('Trip created. Now invite your group.');
@@ -479,9 +648,9 @@ function bookingCard(b, attrs) {
   const d = b.details || {};
   if (b.cat === 'flight') return `<button class="bkc" style="--c:${CATS.flight.c}" ${attrs}><div class="t">${esc(flightHead(b))}</div>
     <div class="leg">${legRow(hm(d.depart), [d.from, d.fromTerminal].filter(Boolean).join(' '), dshort(d.depart || b.date))}${legRow(hm(d.arrive), [d.to, d.toTerminal].filter(Boolean).join(' '), dshort(d.arrive))}</div>
-    <div class="chips2">${d.ref ? `<span>Booking ${esc(d.ref)}</span>` : ''}${d.gate ? `<span>Gate ${esc(d.gate)}</span>` : ''}<span class="${d.seatDone ? 'ok' : ''}">${d.seatDone ? 'Seat picked' : 'Seat not picked'}</span><span class="${d.checkinDone ? 'ok' : ''}">${d.checkinDone ? 'Checked in' : 'Not checked in'}</span></div></button>`;
-  if (b.cat === 'stay') { const n = nights(d.checkIn, d.checkOut); return `<button class="bkc" style="--c:${CATS.stay.c}" ${attrs}><div class="t">${esc(b.title || 'Hotel')}</div><div class="nightband"><b>${esc(dshort(d.checkIn) || 'Dates TBC')}${d.checkOut ? ' → ' + esc(dshort(d.checkOut)) : ''}</b>${n ? `<span class="muted">${n} night${n > 1 ? 's' : ''}</span>` : ''}</div><div class="sub">${[d.address, d.ref ? 'Reservation ' + d.ref : ''].filter(Boolean).map(esc).join(' · ')}</div></button>`; }
-  return `<button class="bkc" style="--c:${CATS.transport.c}" ${attrs}><div class="t">${esc(b.title)}</div><div class="sub">${esc([d.from && d.to ? d.from + ' → ' + d.to : '', d.depart ? dshort(d.depart) + ' ' + hm(d.depart) : ''].filter(Boolean).join(' · '))}</div></button>`;
+    <div class="chips2">${d.ref ? `<span>Booking ${esc(d.ref)}</span>` : ''}${d.gate ? `<span>Gate ${esc(d.gate)}</span>` : ''}${b.id ? `<span class="${myFl(b.id).seatDone ? 'ok' : ''}">${myFl(b.id).seatDone ? 'Seat picked' : 'Seat not picked'}</span><span class="${myFl(b.id).checkinDone ? 'ok' : ''}">${myFl(b.id).checkinDone ? 'Checked in' : 'Not checked in'}</span>` : ''}${fileCount(b) ? `<span class="ok">${fileCount(b) > 1 ? fileCount(b) + ' files' : 'Ticket attached'}</span>` : ''}</div></button>`;
+  if (b.cat === 'stay') { const n = nights(d.checkIn, d.checkOut); return `<button class="bkc" style="--c:${CATS.stay.c}" ${attrs}><div class="t">${esc(b.title || 'Hotel')}</div><div class="nightband"><b>${esc(dshort(d.checkIn) || 'Dates TBC')}${d.checkOut ? ' → ' + esc(dshort(d.checkOut)) : ''}</b>${n ? `<span class="muted">${n} night${n > 1 ? 's' : ''}</span>` : ''}</div><div class="sub">${[d.address, d.ref ? 'Reservation ' + d.ref : '', fileCount(b) ? (fileCount(b) > 1 ? fileCount(b) + ' files' : '1 file') : ''].filter(Boolean).map(esc).join(' · ')}</div></button>`; }
+  return `<button class="bkc" style="--c:${CATS.transport.c}" ${attrs}><div class="t">${esc(b.title)}</div><div class="sub">${esc([d.from && d.to ? d.from + ' → ' + d.to : '', d.depart ? dshort(d.depart) + ' ' + hm(d.depart) : (b.date ? dshort(b.date) : ''), d.ref ? 'Ref ' + d.ref : '', fileCount(b) ? (fileCount(b) > 1 ? fileCount(b) + ' tickets/files' : 'Ticket attached') : ''].filter(Boolean).join(' · '))}</div></button>`;
 }
 function legRow(time, place, date) { return `<span class="tm">${esc(time || '--:--')}</span><span class="pl">${esc(place || '')}</span><span class="dt">${esc(date)}</span>`; }
 function bookingFromFlight(f) { return { cat: 'flight', title: [f.flightNo, f.from && f.to ? f.from + ' → ' + f.to : ''].filter(Boolean).join(' '), date: (f.depart || '').slice(0, 10), time: hm(f.depart), amount: null, cur: 'SGD', rate: null, paidBy: '', split: { mode: 'none', ids: [], custom: {} }, details: Object.fromEntries(Object.entries(f).filter(([, v]) => v)), notes: '' }; }
@@ -493,29 +662,29 @@ async function scanBooking(kind, file, st, curs) {
     if (kind === 'flight') {
       const legs = parseFlights(text).filter(l => l.flightNo);
       st.className = 'status'; st.textContent = legs.length ? `Found ${legs.length} flight${legs.length > 1 ? 's' : ''}. Tap each to check the times and terminals.` : 'Couldn’t find flights in that. Try a clearer screenshot or type them in.';
-      return legs.map(l => ({ ...bookingFromFlight(l), blob }));
+      return legs.map(l => ({ ...bookingFromFlight(l), pend: [{ blob, name: 'Booking screenshot.jpg', mime: 'image/jpeg' }] }));
     }
     const h = parseHotel(text); st.className = 'status';
     st.textContent = h.title || h.checkIn ? 'Read the booking. Tap it to check the details.' : 'Couldn’t read much from that. Tap the new hotel to fill it in.';
-    return [{ ...bookingFromHotel(h), blob }];
+    return [{ ...bookingFromHotel(h), pend: [{ blob, name: 'Booking screenshot.jpg', mime: 'image/jpeg' }] }];
   } catch (x) { st.className = 'status'; st.textContent = 'Couldn’t read the screenshot here (needs signal the first time). Please type it in.'; return []; }
 }
-function bookingSheet(kind, b, blob, onSave, onDelete) {
-  b = JSON.parse(JSON.stringify({ ...(b || {}), blob: undefined })); const d = b.details || {}; let img = blob || null;
+function bookingSheet(kind, b, onSave, onDelete) {
+  const add = [...((b && b.pend) || [])]; b = JSON.parse(JSON.stringify({ ...(b || {}), pend: undefined })); const d = b.details || {}; const keep = filesOf(b);
   const fields = DETAILS[kind];
   openSheet(`<form class="form" id="bf" novalidate><h2>${kind === 'flight' ? 'Flight' : kind === 'stay' ? 'Hotel' : 'Transport'}</h2>
   ${kind !== 'flight' ? `<label>${kind === 'stay' ? 'Hotel name' : 'What'}<input name="title" value="${esc(b.title || '')}"></label>` : ''}
-  <div class="row">${fields.map(([k, l, ty]) => `<label>${l}<input data-d="${k}" type="${ty || 'text'}" value="${esc(ty === 'datetime-local' ? String(d[k] || '').slice(0, 16) : d[k] || '')}" ${k === 'from' || k === 'to' ? 'maxlength="40" style="text-transform:uppercase"' : ''}></label>`).join('')}</div>
-  <label>Notes<textarea name="notes" rows="2">${esc(b.notes || '')}</textarea></label>${img ? `<img class="full" alt="Screenshot" src="${URL.createObjectURL(img)}">` : ''}
+  <div class="row">${fields.map(([k, l, ty]) => `<label>${l}<input data-d="${k}" type="${ty || 'text'}" value="${esc(ty === 'datetime-local' ? String(d[k] || '').slice(0, 16) : d[k] || '')}" ${kind === 'flight' && (k === 'from' || k === 'to') ? 'maxlength="40" style="text-transform:uppercase"' : ''}></label>`).join('')}</div>
+  <label>Notes<textarea name="notes" rows="2">${esc(b.notes || '')}</textarea></label><div id="batt"></div>
   <p class="err" id="berr"></p><div class="actions">${onDelete ? '<button type="button" class="btn danger" id="bdel">Remove</button>' : ''}<span class="sp"></span><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary">Save</button></div></form>`, sh => {
     const del = sh.querySelector('#bdel'); if (del) del.onclick = () => { closeSheet(); onDelete(); };
+    attachEditor(sh.querySelector('#batt'), keep, add, null, null, f => !S.trip || canDelFile(f));
     sh.querySelector('#bf').onsubmit = e => {
-      e.preventDefault(); const det = {}; for (const x of sh.querySelectorAll('[data-d]')) { let v = x.value.trim(); if (x.dataset.d === 'from' || x.dataset.d === 'to') v = v.toUpperCase(); if (v) det[x.dataset.d] = v; }
-      for (const k of ['seatDone', 'checkinDone']) if (d[k]) det[k] = d[k];
+      e.preventDefault(); const det = {}; for (const x of sh.querySelectorAll('[data-d]')) { let v = x.value.trim(); if (kind === 'flight' && (x.dataset.d === 'from' || x.dataset.d === 'to')) v = v.toUpperCase(); if (v) det[x.dataset.d] = v; }
       const title = kind === 'flight' ? [det.flightNo, det.from && det.to ? det.from + ' → ' + det.to : ''].filter(Boolean).join(' ') : (sh.querySelector('[name=title]').value.trim());
       if (!title) { sh.querySelector('#berr').textContent = kind === 'flight' ? 'Add at least the flight number.' : 'Add a name.'; return; }
       const date = kind === 'stay' ? det.checkIn || '' : (det.depart || '').slice(0, 10);
-      closeSheet(); onSave({ cat: kind, amount: null, cur: 'SGD', rate: null, paidBy: '', split: { mode: 'none', ids: [], custom: {} }, ...b, title, date, time: kind === 'stay' ? '' : hm(det.depart), details: det, notes: sh.querySelector('[name=notes]').value.trim(), blob: img || undefined });
+      closeSheet(); onSave({ cat: kind, amount: null, cur: 'SGD', rate: null, paidBy: '', split: { mode: 'none', ids: [], custom: {} }, ...b, title, date, time: kind === 'stay' ? '' : hm(det.depart), details: det, notes: sh.querySelector('[name=notes]').value.trim(), files: keep, pend: add });
     };
   });
 }
@@ -523,18 +692,17 @@ function bookingSheet(kind, b, blob, onSave, onDelete) {
 async function addBookingsInTrip(kind, file) {
   const st = { className: '', textContent: '' }; toast('Reading the screenshot…');
   const got = await scanBooking(kind, file, st, curList()); toast(st.textContent);
-  if (!got.length) { bookingSheet(kind, {}, null, d => saveBooking(d)); return; }
+  if (!got.length) { bookingSheet(kind, {}, d => saveBooking(d)); return; }
   const review = () => openSheet(`<div class="form"><h2>Check ${got.length > 1 ? 'these' : 'this'}</h2><p class="muted small" style="margin:0">Read from your screenshot. Tap to fix anything, then add.</p><div class="bk" id="rv">${got.map((b, i) => bookingCard(b, `data-ri="${i}"`)).join('')}</div>
     <div class="actions"><span class="sp"></span><button class="btn" data-act="close">Cancel</button><button class="btn primary" id="radd">Add ${got.length > 1 ? 'all' : ''}</button></div></div>`, sh => {
-    sh.querySelector('#rv').onclick = e => { const c = e.target.closest('[data-ri]'); if (!c) return; const i = +c.dataset.ri; bookingSheet(kind, got[i], got[i].blob, d => { got[i] = d; review(); }, () => { got.splice(i, 1); if (got.length) review(); }); };
+    sh.querySelector('#rv').onclick = e => { const c = e.target.closest('[data-ri]'); if (!c) return; const i = +c.dataset.ri; bookingSheet(kind, got[i], d => { got[i] = d; review(); }, () => { got.splice(i, 1); if (got.length) review(); }); };
     sh.querySelector('#radd').onclick = async () => { closeSheet(); for (const b of got) await saveBooking(b); toast(`Added ${got.length} ${kind === 'flight' ? 'flight' : 'hotel'}${got.length > 1 ? 's' : ''}`); };
   });
   review();
 }
 async function saveBooking(b, id) {
-  const { blob, ...d } = b; let img = d.img || null;
-  if (blob) { const u = await imageForStore(blob); if (u) img = S.store.putImg(S.tripId, u); }
-  return S.store.setItem(S.tripId, id || null, { ...d, img, by: myId(), at: d.at || Date.now(), upd: Date.now() });
+  const { pend, ...d } = b; const files = [...filesOf(d), ...(await storeFiles(S.tripId, pend))];
+  return S.store.setItem(S.tripId, id || null, { ...d, files, img: null, by: myId(), at: d.at || Date.now(), upd: Date.now() });
 }
 function utcMs(local, code) { if (!local || local.length < 16) return null; const off = AIRPORT_UTC[String(code || '').toUpperCase()]; const t = Date.parse(local.slice(0, 16) + ':00Z'); if (isNaN(t)) return null; return off == null ? Date.parse(local.slice(0, 16)) : t - off * 36e5; }
 function flightSheet(it) {
@@ -545,19 +713,21 @@ function flightSheet(it) {
   openSheet(`<div class="form"><h2>${esc(flightHead(it))}</h2>
     ${ap(d.from, d.fromName, d.fromTerminal, d.depart)}${ap(d.to, d.toName, d.toTerminal, d.arrive)}
     <dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}${cost ? `<dt>Cost</dt><dd>${cost}</dd>` : ''}</dl>
-    <label class="gate">Gate (fill in once it’s announced)<input id="gate" value="${esc(d.gate || '')}" maxlength="8"></label>
-    <div class="checks"><label><input type="checkbox" id="seat" ${d.seatDone ? 'checked' : ''}> Seat picked</label><label><input type="checkbox" id="chk" ${d.checkinDone ? 'checked' : ''}> Checked in online</label></div>
+    ${isOwner() ? `<label class="gate">Gate (fill in once it’s announced)<input id="gate" value="${esc(d.gate || '')}" maxlength="8"></label>` : ''}
+    <div class="checks"><label><input type="checkbox" id="seat" ${myFl(it.id).seatDone ? 'checked' : ''}> I’ve picked my seat</label><label><input type="checkbox" id="chk" ${myFl(it.id).checkinDone ? 'checked' : ''}> I’ve checked in online</label></div>
+    <p class="small muted" style="margin:0">These two ticks are just for you, on this phone.${isOwner() ? '' : ' Only the trip creator can change flight details.'}</p>
     <p class="small muted" style="margin:0">Online check-in usually opens 24–48 hours before departure. Gates are usually announced a few hours before.</p>
     <div class="row">${fno ? `<a class="btn" href="https://www.flightradar24.com/data/flights/${encodeURIComponent(fno.toLowerCase())}" target="_blank" rel="noopener">Live status & gate</a><a class="btn" href="https://www.google.com/search?q=${encodeURIComponent((d.airline || '') + ' ' + fno + ' online check in')}" target="_blank" rel="noopener">Find online check-in</a>` : ''}</div>
-    <div class="row"><button class="btn" id="ics">Add to calendar</button><button class="btn" id="fedit">Edit or add cost</button></div>
-    ${it.img ? `<img class="full" alt="Booking screenshot" data-img="${esc(it.img)}">` : ''}
+    <div class="row"><button class="btn" id="ics">Add to calendar</button>${isOwner() ? '<button class="btn" id="fedit">Edit or add cost</button>' : ''}</div>
+    ${filesList(it)}
     <div class="actions"><span class="sp"></span><button class="btn primary" data-act="close">Done</button></div></div>`, sh => {
-    const save = p => { S.store.updItem(S.tripId, it.id, { details: { ...d, ...p } }); Object.assign(d, p); };
-    sh.querySelector('#seat').onchange = e => save({ seatDone: e.target.checked });
-    sh.querySelector('#chk').onchange = e => save({ checkinDone: e.target.checked });
-    sh.querySelector('#gate').onchange = e => save({ gate: e.target.value.trim() });
+    wireFiles(sh, it);
+    const mine = p => { setMyFl(it.id, p); if (S.view === 'trip' && S.tab === 'overview') render(); };
+    sh.querySelector('#seat').onchange = e => mine({ seatDone: e.target.checked });
+    sh.querySelector('#chk').onchange = e => mine({ checkinDone: e.target.checked });
+    const gate = sh.querySelector('#gate'); if (gate) gate.onchange = e => { S.store.updItem(S.tripId, it.id, { details: { ...d, gate: e.target.value.trim() } }); d.gate = e.target.value.trim(); };
     sh.querySelector('#ics').onclick = () => downloadICS(it);
-    sh.querySelector('#fedit').onclick = () => { closeSheet(); editItem(it); };
+    const fe = sh.querySelector('#fedit'); if (fe) fe.onclick = () => { closeSheet(); editItem(it); };
   });
 }
 function hotelSheet(it) {
@@ -565,9 +735,16 @@ function hotelSheet(it) {
   const rows = [['Check-in', d.checkIn ? dlong(d.checkIn) : ''], ['Check-out', d.checkOut ? dlong(d.checkOut) : ''], ['Nights', n || ''], ['Address', d.address], ['Reservation no.', d.ref], ['Room', d.room], ['Phone', d.phone], ['Cost', Number(it.amount) > 0 ? fmt(Number(it.amount), it.cur) : ''], ['Notes', it.notes]].filter(r => r[1]);
   const q = encodeURIComponent([it.title, d.address].filter(Boolean).join(' '));
   openSheet(`<div class="form"><h2>${esc(it.title)}</h2><dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
-    <div class="row"><a class="btn" href="https://www.google.com/maps/search/?api=1&query=${q}" target="_blank" rel="noopener">Open in Maps</a><button class="btn" id="hedit">Edit or add cost</button></div>
-    ${it.img ? `<img class="full" alt="Booking screenshot" data-img="${esc(it.img)}">` : ''}
-    <div class="actions"><span class="sp"></span><button class="btn primary" data-act="close">Done</button></div></div>`, sh => { sh.querySelector('#hedit').onclick = () => { closeSheet(); editItem(it); }; });
+    <div class="row"><a class="btn" href="https://www.google.com/maps/search/?api=1&query=${q}" target="_blank" rel="noopener">Open in Maps</a>${canEditItem(it) ? '<button class="btn" id="hedit">Edit or add cost</button>' : ''}</div>${canEditItem(it) ? '' : lockNote(it)}
+    ${filesList(it)}
+    <div class="actions"><span class="sp"></span><button class="btn primary" data-act="close">Done</button></div></div>`, sh => { wireFiles(sh, it); const e = sh.querySelector('#hedit'); if (e) e.onclick = () => { closeSheet(); editItem(it); }; });
+}
+function transportSheet(it) {
+  const d = it.details || {};
+  const rows = [['From', d.from], ['To', d.to], ['Departs', d.depart ? dlong(d.depart.slice(0, 10)) + ' ' + hm(d.depart) : (it.date ? dlong(it.date) + (it.time ? ' ' + it.time : '') : '')], ['Booking ref', d.ref], ['Cost', Number(it.amount) > 0 ? fmt(Number(it.amount), it.cur) : ''], ['Notes', it.notes]].filter(r => r[1]);
+  openSheet(`<div class="form"><h2>${esc(it.title || 'Transport')}</h2><dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+    ${filesList(it) || (canEditItem(it) ? '<p class="muted small" style="margin:0">No ticket attached. Tap Edit to add a PDF or screenshot.</p>' : '')}${canEditItem(it) ? '' : lockNote(it)}
+    <div class="actions">${canEditItem(it) ? '<button class="btn" id="tedit">Edit, add ticket or cost</button>' : ''}<span class="sp"></span><button class="btn primary" data-act="close">Done</button></div></div>`, sh => { wireFiles(sh, it); const e = sh.querySelector('#tedit'); if (e) e.onclick = () => { closeSheet(); editItem(it); }; });
 }
 function downloadICS(it) {
   const d = it.details || {}; const s = utcMs(d.depart, d.from); if (s == null) { toast('Add the departure time first.'); return; }
@@ -581,15 +758,24 @@ function downloadICS(it) {
     'BEGIN:VALARM', 'TRIGGER:-PT3H', 'ACTION:DISPLAY', 'DESCRIPTION:' + txt(`Head to the airport for ${name}`), 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([ics], { type: 'text/calendar' })); a.download = (d.flightNo || 'flight').replace(/\W/g, '') + '.ics'; document.body.appendChild(a); a.click(); a.remove();
 }
-function editItem(it) { S.back = S.tab; S.edit = it; S.tab = 'log'; ls.set('tt-tab', 'log'); render(); scrollTo(0, 0); }
+function viewItem(it) {
+  if (it.cat === 'flight') return flightSheet(it); if (it.cat === 'stay') return hotelSheet(it); if (it.cat === 'transport') return transportSheet(it);
+  const amt = Number(it.amount); const sgd = toSGD(amt, it.cur, it.rate); const sp = it.split || {};
+  const who = sp.mode === 'none' ? 'Not split' : sp.mode === 'custom' ? Object.keys(sp.custom || {}).filter(k => Number(sp.custom[k])).map(nameOf).join(', ') : (sp.ids?.length ? sp.ids : active().map(m => m.id)).map(nameOf).join(', ');
+  const rows = [['Category', CATS[it.cat]?.l || 'Other'], ['Date', it.date ? dlong(it.date) + (it.time ? ' ' + it.time : '') : ''], ['Amount', amt > 0 ? fmt(amt, it.cur) + (it.cur && it.cur !== 'SGD' && sgd != null ? ' ≈ ' + fmt(sgd, 'SGD') : '') : ''],
+    ['Paid by', it.paidBy ? nameOf(it.paidBy) : ''], ['Split between', who], ['Notes', it.notes]].filter(r => r[1]);
+  openSheet(`<div class="form"><h2>${esc(it.title || CATS[it.cat]?.l || 'Entry')}</h2><dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>${filesList(it)}${lockNote(it)}
+    <div class="actions"><span class="sp"></span><button class="btn primary" data-act="close">Done</button></div></div>`, sh => wireFiles(sh, it));
+}
+function editItem(it) { if (!canEditItem(it)) return viewItem(it); S.back = S.tab; S.edit = it; S.tab = 'log'; ls.set('tt-tab', 'log'); render(); scrollTo(0, 0); }
 
 /* ---------- Overview ---------- */
 function reminders(flights) {
   const now = Date.now(); const out = [];
   for (const f of flights) {
     const d = f.details || {}; const t = utcMs(d.depart, d.from); if (t == null || t < now) continue; const h = (t - now) / 36e5; const n = flightHead(f);
-    if (h <= 48 && !d.checkinDone) out.push(`<b>Check in online for ${esc(n)}</b>: departs ${esc(dshort(d.depart))} ${esc(hm(d.depart))}${d.fromTerminal ? ' from ' + esc(d.fromTerminal) : ''}. Online check-in is usually open now.`);
-    else if (h <= 24 * 7 && !d.seatDone) out.push(`<b>Pick your seats for ${esc(n)}</b> (departs ${esc(dshort(d.depart))}).`);
+    const my = myFl(f.id); if (h <= 48 && !my.checkinDone) out.push(`<b>Check in online for ${esc(n)}</b>: departs ${esc(dshort(d.depart))} ${esc(hm(d.depart))}${d.fromTerminal ? ' from ' + esc(d.fromTerminal) : ''}. Online check-in is usually open now.`);
+    else if (h <= 24 * 7 && !my.seatDone) out.push(`<b>Pick your seats for ${esc(n)}</b> (departs ${esc(dshort(d.depart))}).`);
   }
   return out.slice(0, 3);
 }
@@ -607,9 +793,10 @@ function overviewView() {
   <div class="cur">${Object.entries(byCur).map(([c, v]) => `<span>${esc(fmt(v, c))}</span>`).join('') || '<span>Nothing logged yet</span>'}</div>
   <div class="stats"><div class="stat"><span class="muted small">Per person (avg)</span><b>${fmt(mem.length ? total / mem.length : 0, 'SGD')}</b></div><div class="stat"><span class="muted small">${mine != null ? 'Your share' : 'Entries'}</span><b>${mine != null ? fmt(mine, 'SGD') : its.filter(i => Number(i.amount) > 0).length}</b></div></div>
   ${missing ? `<p class="small" style="color:var(--neg);margin:10px 0 0">${missing} entr${missing > 1 ? 'ies have' : 'y has'} no exchange rate, so not counted.</p>` : ''}</div>`;
-  h += `<div class="sech"><h2>Flights</h2><label class="linkbtn">+ Screenshot<input type="file" accept="image/*" hidden data-scan="flight"></label><button class="linkbtn" data-act="addbk" data-k="flight">+ Type</button></div>`;
-  h += flights.length ? `<div class="bk">${flights.map(f => bookingCard(f, `data-act="flight" data-id="${esc(f.id)}"`)).join('')}</div>` : `<div class="empty">No flights yet.</div>`;
-  if (trans.length) h += `<h2>Getting around</h2><div class="bk">${trans.map(f => bookingCard(f, `data-act="edit" data-id="${esc(f.id)}"`)).join('')}</div>`;
+  h += `<div class="sech"><h2>Flights</h2>${isOwner() ? `<label class="linkbtn">+ Screenshot<input type="file" accept="image/*" hidden data-scan="flight"></label><button class="linkbtn" data-act="addbk" data-k="flight">+ Type</button>` : '<span class="muted small">Set by the trip creator</span>'}</div>`;
+  h += flights.length ? `<div class="bk">${flights.map(f => bookingCard(f, `data-act="flight" data-id="${esc(f.id)}"`)).join('')}</div>` : `<div class="empty">No flights yet.${isOwner() ? '' : ' The trip creator adds them.'}</div>`;
+  h += `<div class="sech"><h2>Trains & transport</h2><button class="linkbtn" data-act="addbk" data-k="transport">+ Add</button></div>`;
+  h += trans.length ? `<div class="bk">${trans.map(f => bookingCard(f, `data-act="transport" data-id="${esc(f.id)}"`)).join('')}</div>` : `<div class="empty">No trains or transfers yet. Add one with its PDF or screenshot ticket.</div>`;
   h += `<div class="sech"><h2>Hotels</h2><label class="linkbtn">+ Screenshot<input type="file" accept="image/*" hidden data-scan="stay"></label><button class="linkbtn" data-act="addbk" data-k="stay">+ Type</button></div>`;
   h += stays.length ? `<div class="bk">${stays.map(s => bookingCard(s, `data-act="hotel" data-id="${esc(s.id)}"`)).join('')}</div>` : `<div class="empty">No hotels yet.</div>`;
   const ck = Object.keys(CATS).filter(k => cats[k] > 0);
@@ -656,7 +843,7 @@ function statementRows() {
     const sp = i.split || {}; const n = sp.mode === 'custom' ? Object.values(sp.custom || {}).filter(v => Number(v) > 0).length : (sp.ids?.length || active().length);
     const who = sp.mode === 'none' ? 'Not split' : `${nameOf(i.paidBy)} paid · ${sp.mode === 'custom' ? 'custom split' : 'split ' + n}`;
     h += `<button class="tx" data-act="edit" data-id="${esc(i.id)}" style="--c:${(CATS[i.cat] || CATS.other).c}"><span class="d"><span class="tag"></span>${esc(i.title || CATS[i.cat]?.l)}</span><span class="a">${fmt(Number(i.amount), i.cur)}</span>
-    <span class="m">${esc((CATS[i.cat] || CATS.other).l)} · ${esc(who)}${i.img ? ' · photo' : ''}</span><span class="s">${i.cur !== 'SGD' && S.showSGD ? (s == null ? 'no rate' : '≈ ' + fmt(s, 'SGD')) : ''}</span></button>`;
+    <span class="m">${esc((CATS[i.cat] || CATS.other).l)} · ${esc(who)}${filesOf(i).length ? ' · ' + (filesOf(i).length > 1 ? filesOf(i).length + ' files' : filesOf(i)[0].mime === 'application/pdf' ? 'PDF' : 'photo') : ''}</span><span class="s">${i.cur !== 'SGD' && S.showSGD ? (s == null ? 'no rate' : '≈ ' + fmt(s, 'SGD')) : ''}</span></button>`;
   }
   return h + (f.cat === 'payment' ? '' : `<div class="tot"><span>${filtered ? 'Total shown' : 'Trip total'}</span><span>${fmt(total, 'SGD')}</span></div>`);
 }
@@ -689,13 +876,15 @@ function peopleView() {
   if (own) h += `<h2>Invite</h2><p class="small muted" style="margin:0 0 8px">Send the link, then the password in a separate message. You approve everyone who asks.</p>
     <div class="code">${esc(inviteLink(t.id))}</div><div class="pwrow"><span class="muted small">Password</span><b id="pwv">${S.pw ? esc(S.pw) : '••••••'}</b><button class="linkbtn" data-act="showpw">${S.pw ? 'Change' : 'Show'}</button></div>
     <div class="row"><button class="btn red" data-act="share">Share invite link</button><button class="btn" data-act="copycode">Copy code</button></div>`;
-  h += `<h2>People <span class="muted small">${act.length} of ${t.pax}</span></h2><div class="people">${members().map(m => {
+  h += `<h2>People <span class="muted small">${act.length} of ${Number(t.pax) || 0}</span></h2><div class="people">${members().map(m => {
     const tag = m.uid === t.owner ? 'Trip creator' : m.left ? 'Removed' : m.uid ? 'Joined' : 'Added by creator (no app)';
     return `<div class="person ${m.left ? 'gone' : ''}"><div><b>${esc(m.name)}</b>${m.uid === S.uid ? ' <span class="muted small">(you)</span>' : ''}<div class="muted small">${tag}</div></div>${own && m.uid !== t.owner ? `<div class="actions"><button class="linkbtn" data-act="rename" data-id="${esc(m.id)}">Rename</button>${m.left ? '' : `<button class="linkbtn danger" data-act="kick" data-id="${esc(m.id)}">Remove</button>`}</div>` : ''}</div>`;
   }).join('')}</div>`;
   if (own) h += `<div class="row" style="margin-top:10px"><button class="btn" data-act="addperson" ${act.length >= t.pax ? 'disabled' : ''}>Add someone without the app</button><button class="btn" data-act="tripedit">Trip details & currencies</button></div>${act.length >= t.pax ? '<p class="small muted">The trip is full. Raise the number of people in Trip details to add more.</p>' : ''}`;
   h += `<h2>Currencies</h2><p class="small">${esc(Object.entries(t.rates || {}).map(([c, r]) => `1 SGD = ${r} ${c}`).join(' · ') || 'SGD only')}</p>`;
-  if (own) h += `<h2>Records</h2><p class="small muted" style="margin:0 0 8px">Download everything: statement, who owes whom, flights and hotels.</p><div class="row"><button class="btn" data-act="pdf">Download PDF</button><button class="btn" data-act="xlsx">Download Excel</button></div><p class="status" id="expst" style="margin-top:6px"></p>`;
+  if (own) h += `<h2>Records</h2><p class="small muted" style="margin:0 0 8px">Download everything: statement, who owes whom, flights and hotels.</p><div class="row"><button class="btn" data-act="pdf">Download PDF</button><button class="btn" data-act="xlsx">Download Excel</button></div><p class="status" id="expst" style="margin-top:6px"></p>
+    <h2>Photos & files</h2><p class="small muted" style="margin:0 0 8px">Only people in this trip can open its receipt photos, screenshots and PDF tickets. ${t.filesUntil ? `They’re deleted automatically on <b>${esc(dlong(new Date(t.filesUntil).toISOString().slice(0, 10)))}</b>, 1 year after the trip ends.` : 'Add an end date in Trip details so they’re deleted automatically 1 year after the trip.'} Entries, amounts and who owes whom are kept. Downloads are saved on your phone, not online.</p>
+    <div class="row"><button class="btn" data-act="zipfiles" ${S.items.some(i => filesOf(i).length) ? '' : 'disabled'}>Download all photos & files (.zip)</button><button class="btn danger" data-act="delphotos" ${S.items.some(i => filesOf(i).length) ? '' : 'disabled'}>Delete them all now</button></div><p class="status" id="zipst" style="margin-top:6px"></p>`;
   h += `<h2>This phone</h2><div class="actions"><button class="linkbtn" data-act="home">Switch trip</button><button class="linkbtn" data-act="forget" data-id="${esc(t.id)}">Remove trip from this phone</button>${own ? '<button class="linkbtn danger" data-act="deltrip">Delete trip for everyone</button>' : ''}</div>`;
   return h;
 }
@@ -736,7 +925,7 @@ function tripEditSheet() {
     <label>Number of people</label><div class="stepper"><button type="button" class="x" data-d="-1">−</button><b id="paxn">${e.pax}</b><button type="button" class="x" data-d="1">+</button></div>
     <fieldset><legend>Countries</legend><input id="cq" type="search" placeholder="Search countries"><div class="chipgrid" id="cgrid"></div></fieldset>
     <fieldset><legend>Currencies</legend><div id="crates" class="form"></div><button type="button" class="linkbtn" id="rfetch">Use today’s rates</button><p class="small muted" id="cnote" style="margin:0"></p></fieldset>
-    <p class="err" id="terr"></p><div class="actions"><span class="sp"></span><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary">Save</button></div></form>`, sh => {
+    <p class="confirm" id="tconf" hidden></p><p class="err" id="terr"></p><div class="actions"><span class="sp"></span><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary" id="tsave">Save</button></div></form>`, sh => {
     const q = s => sh.querySelector(s);
     const grid = () => { const s = q('#cq').value.trim().toLowerCase(); q('#cgrid').innerHTML = COUNTRIES.filter(c => e.countries.includes(c.c) || (s && c.n.toLowerCase().includes(s))).map(c => `<button type="button" class="${e.countries.includes(c.c) ? 'on' : ''}" data-c="${c.c}">${esc(c.n)} <span>${c.cur}</span></button>`).join(''); };
     const rates = () => { q('#crates').innerHTML = curs().map(c => `<div class="crow"><b>${c}</b><span>1 SGD =</span><input data-r="${c}" inputmode="decimal" value="${esc(e.rates[c] ?? '')}" aria-label="${c} rate"><span></span></div>`).join('') || '<p class="muted small" style="margin:0">SGD only.</p>'; };
@@ -748,7 +937,15 @@ function tripEditSheet() {
     q('#te').onsubmit = ev => {
       ev.preventDefault(); const f = ev.target; const name = f.elements.name.value.trim(); if (!name) { q('#terr').textContent = 'Give the trip a name.'; return; }
       const rs = {}; for (const c of curs()) { if (!(e.rates[c] > 0)) { q('#terr').textContent = `Add a rate for ${c}.`; return; } rs[c] = e.rates[c]; }
-      S.store.updTrip(t.id, { name, start: f.elements.start.value || '', end: f.elements.end.value || '', pax: e.pax, countries: e.countries, rates: rs });
+      const start = f.elements.start.value || '', end = f.elements.end.value || ''; const fu = filesUntilFor(end);
+      if (start && end && end < start) { q('#terr').textContent = 'The end date is before the start date.'; return; }
+      const ch = []; if (start !== (t.start || '') || end !== (t.end || '')) ch.push(`Dates: ${drange(t.start, t.end) || 'not set'} → ${drange(start, end) || 'not set'}`);
+      if (e.pax !== t.pax) ch.push(`Number of people: ${t.pax} → ${e.pax}`);
+      if (ch.length && e.confirmed !== ch.join('|')) {
+        e.confirmed = ch.join('|'); const c = q('#tconf'); c.hidden = false; q('#terr').textContent = '';
+        c.innerHTML = `<b>Please confirm</b><br>${ch.map(esc).join('<br>')}<br><span class="muted small">Everyone in the trip will see the change.</span>`; q('#tsave').textContent = 'Confirm and save'; return;
+      }
+      S.store.updTrip(t.id, { name, start, filesUntil: fu, filesWiped: fu && Date.now() > fu ? !!t.filesWiped : false, pax: e.pax, countries: e.countries, rates: rs });
       S.store.setInfo(t.id, { name, ownerName: nameOf(myId()) }); closeSheet(); toast('Trip saved');
     };
   });
@@ -759,14 +956,14 @@ function mountLog(root) {
   const t = S.trip; const mem = members(); const act = active(); const pre = S.edit || {}; const editing = !!pre.id;
   const it = JSON.parse(JSON.stringify(Object.assign({ cat: 'food', title: '', date: defDate(), time: '', amount: '', cur: curList()[0] || 'SGD', rate: null, paidBy: myId() || act[0]?.id || '', split: { mode: 'equal', ids: act.map(m => m.id), custom: {} }, details: {}, notes: '', img: null }, pre)));
   if (!it.split || !it.split.mode) it.split = { mode: 'equal', ids: act.map(m => m.id), custom: {} };
-  if (editing && it.split.mode === 'none' && !(Number(it.amount) > 0) && (it.cat === 'flight' || it.cat === 'stay')) it.split = { mode: 'equal', ids: act.map(m => m.id), custom: {} }, it.paidBy = it.paidBy || myId() || act[0]?.id || '';
+  if (editing && it.split.mode === 'none' && !(Number(it.amount) > 0) && (it.cat === 'flight' || it.cat === 'stay' || it.cat === 'transport')) it.split = { mode: 'equal', ids: act.map(m => m.id), custom: {} }, it.paidBy = it.paidBy || myId() || act[0]?.id || '';
   it.split.custom = it.split.custom || {}; it.split.ids = it.split.ids || act.map(m => m.id); it.details = it.details || {}; if (!CATS[it.cat]) it.cat = 'other';
-  let newBlob = null, dropImg = false;
+  const keep = filesOf(it), add = [], drop = [];
   const curs = [...new Set([...curList(), 'SGD', it.cur].filter(Boolean))];
   const payers = mem.filter(m => !m.left || m.id === it.paidBy);
   root.innerHTML = `${editing ? `<div class="editing"><span>Editing: ${esc(it.title || 'entry')}</span><button class="linkbtn" id="fcancel">Cancel</button></div>` : `<div class="scan"><label class="btn red">Read receipt<input type="file" id="ocr" accept="image/*" hidden></label><label class="btn">Take photo<input type="file" id="ocrcam" accept="image/*" capture="environment" hidden></label></div><p class="status" id="ocrstat" style="margin-top:8px">Snap a receipt and the amount, date and currency are filled in for you to check.</p>`}
   <form class="form" id="f" novalidate style="margin-top:14px">
-  <div class="seg" id="fcat">${Object.entries(CATS).map(([k, c]) => `<button type="button" data-c="${k}" class="${k === it.cat ? 'on' : ''}">${c.l}</button>`).join('')}</div>
+  <div class="seg" id="fcat">${Object.entries(CATS).filter(([k]) => k !== 'flight' || isOwner() || it.cat === 'flight').map(([k, c]) => `<button type="button" data-c="${k}" class="${k === it.cat ? 'on' : ''}">${c.l}</button>`).join('')}</div>
   <label>What was it<input name="title" value="${esc(it.title)}" placeholder="e.g. Dinner at Ichiran" autocomplete="off"></label>
   <div class="row"><label>Amount<input name="amount" inputmode="decimal" value="${esc(it.amount ?? '')}" placeholder="0"></label><label>Currency<select name="cur">${curs.map(c => `<option ${c === it.cur ? 'selected' : ''}>${esc(c)}</option>`).join('')}<option value="__new">Other…</option></select></label></div>
   <div class="rateline" id="rateline"></div>
@@ -808,16 +1005,7 @@ function mountLog(root) {
     const el = q('#detbox'); const ds = DETAILS[it.cat]; if (!ds) { el.innerHTML = ''; return; }
     el.innerHTML = `<fieldset><legend>${CATS[it.cat].l} details</legend><div class="row">${ds.map(([k, l, ty]) => `<label>${l}<input data-d="${k}" type="${ty || 'text'}" value="${esc(ty === 'datetime-local' ? String(it.details[k] || '').slice(0, 16) : it.details[k] || '')}"></label>`).join('')}</div></fieldset>`;
   }
-  function imgrow() {
-    const el = q('#imgrow'); const has = newBlob || (it.img && !dropImg);
-    if (has) {
-      el.innerHTML = `<div id="pv"></div><button type="button" class="linkbtn" id="rmimg">Remove photo</button>`; const pv = el.querySelector('#pv');
-      if (newBlob) pv.innerHTML = `<img alt="Attached photo" src="${URL.createObjectURL(newBlob)}">`; else { pv.innerHTML = `<img alt="Receipt" data-img="${esc(it.img)}">`; hydrateImgs(pv); }
-      el.querySelector('#rmimg').onclick = () => { newBlob = null; dropImg = true; imgrow(); }; return;
-    }
-    el.innerHTML = `<label class="btn">Attach photo or screenshot<input type="file" accept="image/*" hidden id="att"></label>`;
-    el.querySelector('#att').onchange = async e => { const fl = e.target.files[0]; if (fl) { newBlob = await shrink(fl, 1800, .85); dropImg = false; imgrow(); } };
-  }
+  let imgrow = () => { };
   q('#fcat').onclick = e => { const b = e.target.closest('[data-c]'); if (!b) return; collectDet(); it.cat = b.dataset.c; root.querySelectorAll('#fcat button').forEach(x => x.classList.toggle('on', x === b)); detbox(); };
   q('#fmode').onclick = e => { const b = e.target.closest('[data-m]'); if (!b) return; collectSplit(); it.split.mode = b.dataset.m; root.querySelectorAll('#fmode button').forEach(x => x.classList.toggle('on', x === b)); splitbox(); };
   F('cur').onchange = () => {
@@ -825,11 +1013,11 @@ function mountLog(root) {
     it.rate = null; rateline(); splitbox();
   };
   F('amount').oninput = () => { conv(); q('#splitbox').dispatchEvent(new Event(it.split.mode === 'custom' ? 'input' : 'change')); };
-  rateline(); splitbox(); detbox(); imgrow();
+  rateline(); splitbox(); detbox(); imgrow = attachEditor(q('#imgrow'), keep, add, drop, null, canDelFile);
   const cancel = q('#fcancel'); if (cancel) cancel.onclick = () => { const b = S.back || 'statement'; S.edit = null; setTab(b === 'log' ? 'statement' : b); };
   const ocrIn = async e => {
     const fl = e.target.files[0]; e.target.value = ''; if (!fl) return; const st = q('#ocrstat');
-    newBlob = await shrink(fl, 1800, .85); dropImg = false; imgrow();
+    const pb = await pendFrom(fl); if (!pb || pb.mime !== 'image/jpeg') { toast('That isn’t a photo Splitwiser can read.'); return; } add.push(pb); imgrow(); const newBlob = pb.blob;
     const c = F('cur').value; st.className = 'status busy'; st.textContent = 'Reading the receipt on your phone… (first time downloads the reader)';
     try {
       const text = await readImage(newBlob, ocrLang(c === '__new' ? curList() : [c, ...curList()]), p => { st.textContent = `Reading… ${p}%`; });
@@ -848,7 +1036,7 @@ function mountLog(root) {
   if (del) del.onclick = () => {
     q('#facts').innerHTML = `<span>Delete this entry for everyone?</span><span class="sp"></span><button type="button" class="btn" id="fkeep">Keep</button><button type="button" class="btn danger" id="fdel2">Delete</button>`;
     q('#fkeep').onclick = () => { S.edit = S.items.find(x => x.id === it.id) || null; render(); };
-    q('#fdel2').onclick = () => { S.store.delItem(S.tripId, it.id); if (it.img) S.store.delImg(S.tripId, it.img); toast('Deleted'); back(); };
+    q('#fdel2').onclick = () => { S.store.delItem(S.tripId, it.id); for (const f of filesOf(it)) if (canDelFile(f)) S.store.delFile(S.tripId, f); toast('Deleted'); back(); };
   };
   f.onsubmit = async e => {
     e.preventDefault(); const err = q('#ferr'); err.textContent = ''; collectDet(); collectSplit();
@@ -866,15 +1054,14 @@ function mountLog(root) {
     }
     const tr = Number(t.rates?.[cur]); const newRate = cur !== 'SGD' && rate > 0 && !tr ? rate : null;
     const btn = q('#fsave'); btn.disabled = true; btn.textContent = 'Saving…';
-    let img = dropImg ? null : (it.img || null);
-    if (newBlob) { const d = await imageForStore(newBlob); if (d) { const old = it.img; img = S.store.putImg(S.tripId, d); if (old && old !== img) S.store.delImg(S.tripId, old); } }
-    else if (dropImg && it.img) S.store.delImg(S.tripId, it.img);
+    for (const f of drop) S.store.delFile(S.tripId, f);
+    const files = [...keep, ...(await storeFiles(S.tripId, add))];
     const custom = {}; for (const x of mem) { const v = Number(it.split.custom[x.id]); if (v) custom[x.id] = v; }
     const details = {}; for (const k in it.details) if (it.details[k] !== '' && it.details[k] != null) details[k] = typeof it.details[k] === 'boolean' ? it.details[k] : String(it.details[k]);
     const doc = {
       cat: it.cat, title, date: F('date').value || (it.cat === 'stay' ? details.checkIn || '' : (details.depart || '').slice(0, 10)), time: F('time').value || '', amount: a, cur, rate: rate > 0 && rate !== tr && !newRate ? rate : null,
       paidBy: F('paidBy').value || '', split: a ? { mode: it.split.mode, ids: it.split.ids.filter(id => mem.some(x => x.id === id)), custom } : { mode: 'none', ids: [], custom: {} },
-      details, notes: F('notes').value.trim(), img, by: it.by || myId(), at: it.at || Date.now(), upd: Date.now()
+      details, notes: F('notes').value.trim(), files, img: null, by: it.by || myId(), byUid: it.byUid || S.uid, at: it.at || Date.now(), upd: Date.now()
     };
     if (newRate) S.store.updTrip(t.id, { rates: Object.assign({}, t.rates || {}, { [cur]: newRate }) });
     S.store.setItem(S.tripId, editing ? it.id : null, doc);
@@ -901,7 +1088,7 @@ const fileBase = () => (S.trip.name || 'trip').replace(/[^\w\- ]+/g, '').trim().
 async function exportExcel(st) {
   st.className = 'status busy'; st.textContent = 'Building the spreadsheet…';
   try {
-    const X = await loadScript('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js', 'XLSX');
+    const X = await loadScript('xlsx', 'XLSX');
     const { b, total } = ledger(); const tx = settle(b); const { exp, pays, flights, stays, splitText } = rowsFor(); const t = S.trip;
     const wb = X.utils.book_new(); const add = (name, rows, widths) => { const ws = X.utils.aoa_to_sheet(rows); ws['!cols'] = widths.map(w => ({ wch: w })); X.utils.book_append_sheet(wb, ws, name); };
     add('Summary', [[t.name], [drange(t.start, t.end)], ['People', active().map(m => m.name).join(', ')], ['Trip spend (SGD)', r2(total)], [], ['Settle up', '', 'SGD'], ...tx.map(x => [nameOf(x.from) + ' pays', nameOf(x.to), x.amount]), [],
@@ -920,6 +1107,23 @@ async function exportExcel(st) {
     st.className = 'status'; st.textContent = 'Excel file ready.';
   } catch (e) { console.error(e); st.className = 'status'; st.textContent = 'Couldn’t build the file. You need signal the first time.'; }
 }
+async function zipFiles(st) {
+  st.className = 'status busy'; st.textContent = 'Collecting photos and files…';
+  try {
+    const Z = await loadScript('zip', 'JSZip'); const zip = new Z(); let n = 0, miss = 0; const used = {};
+    const items = expenses().filter(i => filesOf(i).length).sort((a, c) => itemDate(a).localeCompare(itemDate(c)));
+    for (const it of items) for (const f of filesOf(it)) {
+      const d = await S.store.getFile(S.tripId, f).catch(() => null); if (!d) { miss++; continue; }
+      const ext = f.mime === 'application/pdf' ? '.pdf' : '.jpg'; const base = `${itemDate(it) || 'no-date'} ${it.title || CATS[it.cat]?.l || 'entry'} - ${String(f.name || 'file').replace(/\.(pdf|jpe?g|png|heic|webp)$/i, '')}`.replace(/[\\/:*?"<>|]+/g, '').slice(0, 90);
+      let nm = base + ext, k = 2; while (used[nm]) nm = `${base} (${k++})${ext}`; used[nm] = 1;
+      const zb = dataToBlob(d, f.mime === 'application/pdf' ? 'application/pdf' : 'image/jpeg'); if (!zb) { miss++; continue; } zip.file(nm, zb); n++; st.textContent = `Collecting… ${n}`;
+    }
+    if (!n) { st.className = 'status'; st.textContent = 'No files to download.'; return; }
+    const blob = await zip.generateAsync({ type: 'blob' });
+    await saveFile(new Blob([blob], { type: 'application/zip' }), fileBase() + '-photos-and-files.zip');
+    st.className = 'status'; st.textContent = `Downloaded ${n} file${n === 1 ? '' : 's'}${miss ? ` (${miss} couldn’t be found)` : ''}.`;
+  } catch (e) { console.error(e); st.className = 'status'; st.textContent = 'Couldn’t build the download. You need signal for this.'; }
+}
 function reportHTML() {
   const t = S.trip; const { b, total, byCur } = ledger(); const tx = settle(b); const { exp, pays, flights, stays, splitText } = rowsFor();
   const tr = (cells, cls) => `<tr class="pb ${cls || ''}">${cells.map(c => `<td>${c}</td>`).join('')}</tr>`;
@@ -937,7 +1141,7 @@ async function exportPDF(st) {
   st.className = 'status busy'; st.textContent = 'Building the PDF…';
   const box = document.createElement('div'); box.className = 'rpbox'; box.innerHTML = reportHTML(); document.body.appendChild(box);
   try {
-    const [h2c, jsp] = await Promise.all([loadScript('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js', 'html2canvas'), loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js', 'jspdf')]);
+    const [h2c, jsp] = await Promise.all([loadScript('h2c', 'html2canvas'), loadScript('jspdf', 'jspdf')]);
     const el = box.firstElementChild; const W = el.offsetWidth; const pageH = Math.floor(W * 297 / 210) - 60; const top0 = el.getBoundingClientRect().top;
     const breaks = [...el.querySelectorAll('.pb')].map(x => x.getBoundingClientRect().bottom - top0).sort((a, c) => a - c);
     const total = el.scrollHeight; const canvas = await h2c(el, { scale: 2, backgroundColor: '#ffffff', windowWidth: W });
@@ -965,6 +1169,18 @@ function closeSheet() { $('#sheetroot').innerHTML = ''; document.body.style.over
 addEventListener('keydown', e => { if (e.key === 'Escape' && $('#scrim')) closeSheet(); });
 
 /* ---------- clicks ---------- */
+document.addEventListener('input', e => {
+  const el = e.target; if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) || /^(file|date|datetime-local|checkbox|radio|number)$/.test(el.type)) return;
+  if (hasLink(el.value)) { el.value = stripLinks(el.value); toast('Links can’t be added to Splitwiser. Only photos and PDFs.'); }
+}, true);
+const droppedFiles = dt => [...(dt?.files || [])];
+function takeFiles(list) {
+  const t = S.dropTarget; if (!t || !t.el.isConnected) { toast('Open an entry or booking first, then paste or drop the photo or PDF.'); return; }
+  const ok = list.filter(okFileType); if (ok.length < list.length) toast('Only photos and PDFs can be added.'); if (ok.length) t.add(ok);
+}
+document.addEventListener('paste', e => { const fs = droppedFiles(e.clipboardData); if (!fs.length) return; e.preventDefault(); takeFiles(fs); });
+document.addEventListener('dragover', e => { if ([...(e.dataTransfer?.types || [])].includes('Files')) e.preventDefault(); });
+document.addEventListener('drop', e => { if (![...(e.dataTransfer?.types || [])].includes('Files')) return; e.preventDefault(); takeFiles(droppedFiles(e.dataTransfer)); });
 document.addEventListener('change', e => {
   const sc = e.target.closest?.('input[data-scan]'); if (!sc) return; const fl = sc.files[0]; sc.value = ''; if (fl) addBookingsInTrip(sc.dataset.scan, fl);
 });
@@ -999,7 +1215,7 @@ document.addEventListener('click', async e => {
   else if (act === 'showpw') {
     if (!S.pw) { try { S.pw = await S.store.getPw(t.id); render(); } catch (x) { toast('Couldn’t load the password. Check your signal.'); } return; }
     openSheet(`<form class="form" id="pf"><h2>Change trip password</h2><p class="muted small" style="margin:0">People already in the trip stay in. Only new requests need the new password.</p><label>New password<input name="pw" value="${esc(S.pw)}" maxlength="30" autocomplete="off"></label><p class="err" id="perr"></p><div class="actions"><span class="sp"></span><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary">Save</button></div></form>`, sh => {
-      sh.querySelector('#pf').onsubmit = ev => { ev.preventDefault(); const v = ev.target.elements.pw.value.trim(); if (v.length < 4) { sh.querySelector('#perr').textContent = 'At least 4 characters.'; return; } S.store.setPw(t.id, v); S.pw = v; closeSheet(); render(); toast('Password changed'); };
+      sh.querySelector('#pf').onsubmit = ev => { ev.preventDefault(); const v = ev.target.elements.pw.value.trim(); if (v.length < 6) { sh.querySelector('#perr').textContent = 'At least 6 characters.'; return; } S.store.setPw(t.id, v); S.pw = v; closeSheet(); render(); toast('Password changed'); };
     });
   }
   else if (act === 'approve') { const r = S.requests.find(x => x.uid === a.dataset.u); if (r) approveSheet(r); }
@@ -1022,15 +1238,28 @@ document.addEventListener('click', async e => {
       sh.querySelector('#dgo').onclick = async () => { const id = t.id; const its = S.items, rq = S.requests; stopTrip(); closeSheet(); try { await S.store.deleteTrip(id, its, rq); } catch (x) { } S.trips = S.trips.filter(x => x.id !== id); saveTrips(); S.tripId = null; S.trip = null; S.view = 'home'; render(); toast('Trip deleted'); };
     });
   }
+  else if (act === 'delphotos') {
+    const withF = S.items.filter(i => filesOf(i).length); const n = withF.reduce((a, i) => a + filesOf(i).length, 0);
+    openSheet(`<div class="form"><h2>Delete all photos & files?</h2><p style="margin:0">This deletes ${n} attached file${n === 1 ? '' : 's'} (photos, screenshots and PDFs) from “${esc(t.name)}” for everyone. Entries and amounts stay. This can’t be undone.</p><div class="actions"><span class="sp"></span><button class="btn" data-act="close">Keep</button><button class="btn danger" id="dpgo">Delete them</button></div></div>`, sh => {
+      sh.querySelector('#dpgo').onclick = async () => { closeSheet(); toast('Deleting…'); try { await S.store.wipeFiles(t.id); toast('Photos & files deleted'); } catch (x) { toast('Couldn’t delete everything. Check your signal and try again.'); } };
+    });
+  }
+  else if (act === 'zipfiles') zipFiles($('#zipst'));
+  else if (act === 'wipeall') {
+    const own = S.trips.filter(x => x.own && x.state === 'member');
+    openSheet(`<div class="form"><h2>Delete photos & files in all your trips?</h2><p style="margin:0">This deletes every receipt photo, screenshot and PDF ticket in the ${own.length} trip${own.length === 1 ? '' : 's'} you created on this phone, for everyone. Expenses, amounts and who owes whom stay. This can’t be undone, so download them first if you want to keep them.</p><div class="actions"><span class="sp"></span><button class="btn" data-act="close">Keep</button><button class="btn danger" id="wago">Delete them</button></div></div>`, sh => {
+      sh.querySelector('#wago').onclick = async () => { closeSheet(); let n = 0, bad = 0; toast('Deleting…'); for (const x of own) { try { n += await S.store.wipeFiles(x.id); } catch (e) { bad++; } } toast(bad ? `Deleted some files; ${bad} trip${bad > 1 ? 's' : ''} couldn’t be reached. Try again with signal.` : `Deleted ${n} file${n === 1 ? '' : 's'} across ${own.length} trip${own.length === 1 ? '' : 's'}`); };
+    });
+  }
   else if (act === 'pdf') exportPDF($('#expst'));
   else if (act === 'xlsx') exportExcel($('#expst'));
-  else if (act === 'addbk') bookingSheet(a.dataset.k, {}, null, d => saveBooking(d));
-  else if (act === 'flight' || act === 'hotel') { const it = S.items.find(i => i.id === a.dataset.id); if (it) (act === 'flight' ? flightSheet : hotelSheet)(it); }
-  else if (act === 'edit') { const it = S.items.find(i => i.id === a.dataset.id); if (it) editItem(it); }
+  else if (act === 'addbk') { if (a.dataset.k === 'flight' && !isOwner()) return toast('Only the trip creator can add flights.'); bookingSheet(a.dataset.k, {}, d => saveBooking(d)); }
+  else if (act === 'flight' || act === 'hotel' || act === 'transport') { const it = S.items.find(i => i.id === a.dataset.id); if (it) ({ flight: flightSheet, hotel: hotelSheet, transport: transportSheet })[act](it); }
+  else if (act === 'edit') { const it = S.items.find(i => i.id === a.dataset.id); if (it) (canEditItem(it) ? editItem : viewItem)(it); }
   else if (act === 'payinfo') {
     const p = S.items.find(i => i.id === a.dataset.id); if (!p) return;
-    openSheet(`<div class="form"><h2>Transfer</h2><p style="margin:0">${esc(nameOf(p.from))} paid ${esc(nameOf(p.to))} ${fmt(Number(p.amount), 'SGD')} on ${esc(dlong(p.date))}.</p><div class="actions"><button class="btn danger" id="pundo">Undo transfer</button><span class="sp"></span><button class="btn" data-act="close">Close</button></div></div>`, sh => {
-      sh.querySelector('#pundo').onclick = () => { S.store.delItem(S.tripId, p.id); closeSheet(); toast('Transfer removed'); };
+    openSheet(`<div class="form"><h2>Transfer</h2><p style="margin:0">${esc(nameOf(p.from))} paid ${esc(nameOf(p.to))} ${fmt(Number(p.amount), 'SGD')} on ${esc(dlong(p.date))}.</p>${canEditItem(p) ? '' : lockNote(p)}<div class="actions">${canEditItem(p) ? '<button class="btn danger" id="pundo">Undo transfer</button>' : ''}<span class="sp"></span><button class="btn" data-act="close">Close</button></div></div>`, sh => {
+      const u = sh.querySelector('#pundo'); if (u) u.onclick = () => { S.store.delItem(S.tripId, p.id); closeSheet(); toast('Transfer removed'); };
     });
   }
   else if (act === 'settle') {
@@ -1047,13 +1276,14 @@ document.addEventListener('click', async e => {
 addEventListener('offline', () => toast('Offline: entries save on this phone and sync later'));
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
 (async () => {
+  if (window.top !== window.self) { document.body.textContent = 'Open Splitwiser directly, not inside another website.'; return; }
   render();
   try {
-    if (window.__TT_STORE) S.store = window.__TT_STORE; // used by automated tests
+    if (window.__TT_STORE) S.store = guardStore(window.__TT_STORE); // used by automated tests
     else if (!firebaseConfig.apiKey || !firebaseConfig.projectId) { S.configMissing = true; render(); return; }
-    else S.store = await firebaseStore(firebaseConfig);
+    else S.store = guardStore(await firebaseStore(firebaseConfig));
   } catch (e) { console.error(e); S.failed = e?.code === 'auth/operation-not-allowed' ? 'Anonymous sign-in is off. Turn it on in Firebase → Authentication → Sign-in method.' : 'Check your signal and try again.'; render(); return; }
-  S.uid = S.store.uid; S.ready = true; watchPending();
+  S.uid = S.store.uid; S.ready = true; watchPending(); sweepExpired();
   const join = new URLSearchParams(location.search).get('join');
   if (join) { history.replaceState(null, '', location.pathname); if (S.trips.some(t => t.id === join && t.state === 'member')) { openTrip(join); return; } S.view = 'home'; render(); joinSheet(join); return; }
   const last = ls.get('tt-last', null);
