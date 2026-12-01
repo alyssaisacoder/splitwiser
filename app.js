@@ -14,7 +14,7 @@ const DETAILS = {
     ['depart', 'Departs (local time)', 'datetime-local'], ['arrive', 'Arrives (local time)', 'datetime-local'], ['gate', 'Gate'], ['ref', 'Booking / reservation no.'], ['pnr', 'Airline booking code (PNR)'], ['seats', 'Seats'], ['fromName', 'From airport name'], ['toName', 'To airport name']],
   transport: [['from', 'From'], ['to', 'To'], ['depart', 'Departs', 'datetime-local'], ['ref', 'Booking ref']],
   activity: [['depart', 'Date and time', 'datetime-local'], ['place', 'Place or address'], ['ref', 'Booking ref']],
-  stay: [['checkIn', 'Check-in', 'date'], ['checkOut', 'Check-out', 'date'], ['address', 'Address'], ['ref', 'Reservation no.'], ['room', 'Room'], ['phone', 'Hotel phone']]
+  stay: [['checkIn', 'Check-in date', 'date'], ['checkInTime', 'Check-in time', 'time'], ['checkOut', 'Check-out date', 'date'], ['checkOutTime', 'Check-out time', 'time'], ['address', 'Address'], ['ref', 'Reservation no.'], ['room', 'Room type'], ['phone', 'Hotel phone']]
 };
 const KEEP_FILES_DAYS = 365; // photos and PDFs are deleted this many days after the trip's end date
 const filesUntilFor = end => isDate(end) ? Date.parse(end + 'T23:59:59+08:00') + KEEP_FILES_DAYS * 864e5 : null;
@@ -94,7 +94,8 @@ const isOwner = () => !!S.trip && S.trip.owner === S.uid;
 const curList = () => Object.keys(S.trip?.rates || {});
 function perSGD(cur, ov) { if (!cur || cur === 'SGD') return 1; const r = Number(ov) || Number(S.trip?.rates?.[cur]); return r > 0 ? r : null; }
 function toSGD(amt, cur, ov) { const r = perSGD(cur, ov); return r && amt != null ? amt / r : null; }
-function defDate() { const t = today(), tr = S.trip; if (tr?.start && tr?.end && (t < tr.start || t > tr.end)) return tr.start; return t; }
+function defDate() { return today(); }
+const nowHM = () => { const d = new Date(); return pad(d.getHours()) + ':' + pad(d.getMinutes()); };
 const expenses = () => S.items.filter(i => i.cat !== 'payment');
 const itemDate = i => i.date || i.details?.checkIn || (i.details?.depart || '').slice(0, 10) || '';
 function saveTrips() { ls.set('tt-trips2', S.trips); }
@@ -140,12 +141,16 @@ export function settle(b) {
 
 /* ================= reading photos on the phone (free) ================= */
 const normText = raw => String(raw || '').replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
-  .replace(/[，]/g, ',').replace(/[．]/g, '.').replace(/[￥]/g, '¥').replace(/[：]/g, ':');
+  .replace(/[，]/g, ',').replace(/[．]/g, '.').replace(/[￥]/g, '¥').replace(/[：]/g, ':')
+  .replace(/\\(?=\s?\d)/g, '¥') // the photo reader often reads ¥ as a backslash
+  .replace(/\b\d\d(\d\d)(?=\s*年)/g, (m, yy) => +m >= 2000 && +m <= 2100 ? m : '20' + yy); // a misread year like 9626年
 export function parseReceipt(raw, fallbackCur) {
   const t = normText(raw); const lines = t.split(/\n+/).map(l => l.trim()).filter(Boolean);
-  let cur = fallbackCur || 'SGD';
+  let cur = '';
   if (/[¥円]/.test(t)) cur = /元|RMB|CNY/.test(t) ? 'CNY' : 'JPY'; else if (/[₩원]|KRW/.test(t)) cur = 'KRW'; else if (/S\$|SGD/.test(t)) cur = 'SGD';
   else if (/NT\$|TWD/.test(t)) cur = 'TWD'; else if (/HK\$|HKD/.test(t)) cur = 'HKD'; else if (/฿|THB|บาท/.test(t)) cur = 'THB'; else if (/\bRM\b|MYR/.test(t)) cur = 'MYR';
+  // no currency printed: prices with cents (12.50) can't be yen or won, so use Singapore dollars
+  if (!cur) cur = (t.match(/\b\d{1,5}\.\d{2}\b/g) || []).length >= 2 && ['JPY', 'KRW', 'TWD', 'VND', 'IDR'].includes(fallbackCur) ? 'SGD' : (fallbackCur || 'SGD');
   const zeroDec = ['JPY', 'KRW', 'TWD', 'VND', 'IDR'].includes(cur);
   const amountsIn = l => {
     if (/(tel|phone|fax|電話|전화|〒|no\.|#|card|カード|카드번호|reg|invoice|receipt\s*no|伝票|번호)/i.test(l) && !/(total|合計|합계|금액)/i.test(l)) return [];
@@ -171,7 +176,15 @@ export function parseReceipt(raw, fallbackCur) {
   const date = findDates(t)[0] || null;
   const time = (t.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/) || []).slice(1, 3);
   const title = (lines.find(l => /[A-Za-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]{2,}/.test(l) && !strong.test(l) && !/(receipt|領収|영수증|tel|date|日付)/i.test(l)) || '').slice(0, 60);
-  return { amount: best, cur, date, time: time.length ? pad(+time[0]) + ':' + time[1] : '', title };
+  // the things bought: lines with a name and a price, leaving out totals, tax, payment and change
+  const items = []; const stop = lines.findIndex(l => strong.test(l) || /sub\s*total|小\s*計|小\s*计|합\s*계/i.test(l));
+  for (const l of stop >= 0 ? lines.slice(0, stop) : lines) { // items come before the subtotal/total
+    if (/\b\d{1,2}:\d{2}\b|\d{1,4}[\/.\-年]\d{1,2}[\/.\-月]\d{1,4}/.test(l)) continue; // date/time lines
+    if (strong.test(l) || weak.test(l) || /(tax|gst|vat|svc|service|tel|phone|visa|master|amex|card|subtotal|rounding|消費税|税|対象|부가세|봉사료|카드|找零)/i.test(l)) continue;
+    const m = l.match(/^(.*?[A-Za-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af].*?)\s+[¥$₩]?\s*((?:\d{1,3}(?:[,.]\d{3})+|\d+)(?:\.\d{1,2})?)\s*$/);
+    if (m && m[1].replace(/[^A-Za-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/g, '').length >= 2) items.push(m[1].replace(/\s{2,}/g, ' ').trim() + ' ' + m[2]);
+  }
+  return { amount: best, cur, date, time: time.length ? pad(+time[0]) + ':' + time[1] : '', title, items: items.slice(0, 15) };
 }
 const MONRE = '(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\.?';
 function findDates(t) {
@@ -196,53 +209,174 @@ export function parseFlights(raw) {
   }
   if (!blocks.length) blocks.push({ y: new Date().getFullYear(), m: 0, d: 0, lines });
   const legs = [];
+  // Phone text readers often see 8 as B, 0 as O, 5 as S or 1 as I/l inside flight numbers (e.g. "CAB26" for CA826).
+  const fixNo = n => n.replace(/[OBSIlZ]/g, c => ({ O: '0', B: '8', S: '5', I: '1', l: '1', Z: '2' }[c]));
+  const addDay = v => { const d = new Date(v.slice(0, 10) + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + 1); return d.toISOString().slice(0, 10) + v.slice(10); };
   for (const b of blocks) {
     const times = [], airports = [], flights = []; let dm = b.m, dd = b.d, dy = b.y;
     const mdRe = new RegExp('^' + MONRE + '\\s*(\\d{1,2})$', 'i');
-    for (const l of b.lines) {
-      const md = l.match(mdRe); if (md) { const m = MON.indexOf(md[1].slice(0, 3)) + 1; dy = m < b.m ? b.y + 1 : b.y; dm = m; dd = +md[2]; continue; }
-      const tm = l.match(/(?:^|\s)([01]?\d|2[0-3]):([0-5]\d)(?!\s*[hm]\b)(?:\s|$)/);
-      if (tm && !/\d+h\s*\d*m/.test(l)) times.push({ t: pad(+tm[1]) + ':' + tm[2], d: dm ? dy + '-' + pad(dm) + '-' + pad(dd) : '' });
+    b.lines.forEach((l, j) => {
+      const md = l.match(mdRe); if (md) { const m = MON.indexOf(md[1].slice(0, 3)) + 1; dy = m < b.m ? b.y + 1 : b.y; dm = m; dd = +md[2]; return; }
+      const day = dm ? dy + '-' + pad(dm) + '-' + pad(dd) : '';
+      const tm = l.match(/(?:^|\s)([01]?\d|2[0-3]):([0-5]\d)(?!\s*[hm]\b)(?:\s|$)/); const tmv = tm && !/\d+h\s*\d*m/.test(l) ? pad(+tm[1]) + ':' + tm[2] : '';
+      if (tmv) times.push({ t: tmv, d: day, j });
       const ap = l.match(/(?:^|\s|\d)([A-Z]{3})\s+([A-Z][A-Za-z.'\- ]{2,}?)(?:\s+(T\s?\d+[A-Z]?|Terminal\s*\d+))?\s*[>›]?\s*$/);
-      if (ap && !/(Air|Airways|Airlines|class|Economy|Business)\b/.test(ap[2])) airports.push({ code: ap[1], name: ap[2].trim().replace(/\s+Intl\.?$/, ' International'), term: (ap[3] || '').replace(/Terminal\s*/i, 'T').replace(/\s/g, '') });
+      if (ap && !/(Air|Airways|Airlines|class|Economy|Business)\b/.test(ap[2])) airports.push({ code: ap[1], name: ap[2].trim().replace(/\s+Intl\.?$/, ' International').replace(/(\w)lntl\.?$/, '$1 International'), term: (ap[3] || '').replace(/Terminal\s*/i, 'T').replace(/\s/g, ''), t: tmv, d: day, j });
       if (!/(Airbus|Boeing|Embraer|ATR|Bombardier|aircraft)/i.test(l)) {
-        const fl = l.match(/([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,3})\s+([A-Z][A-Z0-9]|[0-9][A-Z])\s?(\d{1,4})\b/);
-        if (fl && /(Air|Airways|Airlines|Aviation|Jet|Scoot|AirAsia|Cathay|Lines|Express|Peach|Jin|Jeju|T'way|ANA|JAL|Pacific)/i.test(fl[1] + ' ' + l)) flights.push({ airline: fl[1].replace(/^(?:[a-z@&]\s+)/, ''), no: fl[2] + fl[3], cabin: (l.match(/(Economy|Premium Economy|Business|First)/i) || [])[1] || '' });
+        const fl = l.match(/([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,3})\s+([A-Z][A-Z0-9]|[0-9][A-Z])\s?([0-9OBSIlZ]{1,4})\b/);
+        if (fl && /\d/.test(fl[3]) && /(Air|Airways|Airlines|Aviation|Jet|Scoot|AirAsia|Cathay|Lines|Express|Peach|Jin|Jeju|T'way|ANA|JAL|Pacific)/i.test(fl[1] + ' ' + l))
+          flights.push({ airline: fl[1].replace(/^(?:[a-z@&]\s+)/, '').replace(/^Air(?=[A-Z])/, 'Air '), no: fl[2] + fixNo(fl[3]), cabin: (l.match(/(Economy|Premium Economy|Business|First)/i) || [])[1] || '', j });
       }
-    }
-    for (let i = 0; i < flights.length; i++) {
-      const dep = airports[2 * i], arr = airports[2 * i + 1], td = times[2 * i], ta = times[2 * i + 1];
+    });
+    // Each flight sits between its departure airport (above) and arrival airport (below). If the text was read
+    // column by column instead, fall back to pairing airports and times in order.
+    const near = flights.map(f => ({ dep: [...airports].reverse().find(a => a.j < f.j), arr: airports.find(a => a.j > f.j) }));
+    const positional = flights.length && near.every(x => x.dep && x.arr && x.dep.t && x.arr.t);
+    flights.forEach((f, i) => {
+      const dep = positional ? near[i].dep : airports[2 * i], arr = positional ? near[i].arr : airports[2 * i + 1];
+      const td = positional ? dep : times[2 * i], ta = positional ? arr : times[2 * i + 1];
+      const depart = td && td.d && td.t ? td.d + 'T' + td.t : '';
+      let arrive = ta && ta.d && ta.t ? ta.d + 'T' + ta.t : '';
+      if (depart && arrive) { const a = utcMs(arrive, arr?.code), d = utcMs(depart, dep?.code); if (a != null && d != null && a <= d) arrive = addDay(arrive); }
       legs.push({
-        airline: flights[i].airline, flightNo: flights[i].no, from: dep?.code || '', fromName: dep?.name || '', fromTerminal: dep?.term || '',
-        to: arr?.code || '', toName: arr?.name || '', toTerminal: arr?.term || '', depart: td && td.d ? td.d + 'T' + td.t : '', arrive: ta && ta.d ? ta.d + 'T' + ta.t : '', ref, pnr, cabin: flights[i].cabin
+        airline: f.airline, flightNo: f.no, from: dep?.code || '', fromName: dep?.name || '', fromTerminal: dep?.term || '',
+        to: arr?.code || '', toName: arr?.name || '', toTerminal: arr?.term || '', depart, arrive, ref, pnr, cabin: f.cabin
       });
-    }
+    });
   }
   return legs;
 }
-export function parseHotel(raw) {
+// Hotel bookings (trip.com, Booking.com, Agoda, hotel emails), usually read from several screenshots joined together.
+const CUR_TOKENS = [[/S\$|\bSGD\b/i, 'SGD'], [/\bJPY\b|円/i, 'JPY'], [/\bKRW\b|₩|원/i, 'KRW'], [/\bCNY\b|\bRMB\b|元/i, 'CNY'], [/HK\$|\bHKD\b/i, 'HKD'], [/NT\$|\bTWD\b/i, 'TWD'],
+  [/\bMYR\b|\bRM\s?\d/i, 'MYR'], [/\bTHB\b|฿|บาท/i, 'THB'], [/\bVND\b|₫/i, 'VND'], [/\bIDR\b|\bRp\s?\d/i, 'IDR'], [/\bPHP\b|₱/i, 'PHP'], [/\bAUD\b|A\$/i, 'AUD'], [/\bEUR\b|€/i, 'EUR'], [/\bGBP\b|£/i, 'GBP'], [/US\$|\bUSD\b/i, 'USD'], [/[¥￥]/, 'JPY']];
+function curIn(l) { for (const [re, c] of CUR_TOKENS) if (re.test(l)) return c; return ''; }
+function moneyIn(l, cur) {
+  const zero = ['JPY', 'KRW', 'TWD', 'VND', 'IDR'].includes(cur); const out = []; let m;
+  const re = /(?:^|[^\d.,])(\d{1,3}(?:[,，]\d{3})+|\d+)(?:\.(\d{1,2}))?(?![\d:\/%])/g;
+  while ((m = re.exec(l))) { const v = Number(m[1].replace(/[,，]/g, '') + (m[2] && !zero ? '.' + m[2] : '')); if (v > 0 && v < 1e9 && !(Number.isInteger(v) && v >= 1900 && v <= 2100 && !m[2])) out.push(v); }
+  return out;
+}
+export function parseHotel(raw, big = []) {
   const t = normText(raw); const lines = t.split(/\n+/).map(l => l.trim()).filter(Boolean);
-  const name = (lines.find(l => /(hotel|inn|resort|hostel|suites|ryokan|residence|lodge|villa|apartment|ホテル|旅館|호텔|리조트|酒店|飯店|饭店)/i.test(l) && l.length < 70 && !/(booking|reservation|confirm|policy)/i.test(l)) || '').replace(/[>›]\s*$/, '').trim();
+  const label = /(booking|reservation|confirm|policy|check|cancel|contact|rules|info|itinerary|thank|your |details|total|price|paid|order|status|night|room|guest|trip\.com|agoda|expedia|airbnb|ご予約|予約|확인|預訂|订单)/i;
+  let name = (lines.find(l => /(hotel|inn|resort|hostel|suites|ryokan|residence|lodge|villa|apartment|ホテル|旅館|호텔|리조트|酒店|飯店|饭店)/i.test(l) && l.length < 70 && !label.test(l)) || '').replace(/[>›]\s*$/, '').trim();
+  // the hotel name is usually the biggest text on the page
+  const nameLike = l => l && l.length >= 3 && l.length < 70 && !label.test(l) && !/\d{3,}|@|[¥$₩]/.test(l) && (l.match(/[A-Za-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/g) || []).length >= l.replace(/\s/g, '').length * .7;
+  const bigName = big.map(b => normText(b).trim()).find(nameLike);
+  if (bigName && (!name || /(hotel|inn|resort|hostel|ryokan|ホテル|旅館|호텔|酒店)/i.test(bigName))) name = bigName.replace(/[>›]\s*$/, '').trim();
+  // no "hotel" in the name (e.g. "Maison Glad Jeju"): the first plain name-like line before the check-in details
+  if (!name) { const before = t.search(/check[\s-]*in|チェックイン|체크인|入住/i); name = (lines.find(l => (before < 0 || t.indexOf(l) < before) && l.length >= 3 && l.length < 60 && !label.test(l) && !/\d{3,}|@/.test(l) && (l.match(/[A-Za-z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/g) || []).length >= l.replace(/\s/g, '').length * .7) || '').trim(); }
+  // dates: the first date after "check-in", and the first date after "check-out" that is later than check-in
   const ds = findDates(t); let checkIn = '', checkOut = '';
   const ci = t.search(/check[\s-]*in|チェックイン|체크인|入住/i), co = t.search(/check[\s-]*out|チェックアウト|체크아웃|退房/i);
-  if (ci >= 0) checkIn = findDates(t.slice(ci))[0] || ''; if (co >= 0) checkOut = findDates(t.slice(co))[0] || '';
-  if (!checkIn && ds.length) checkIn = [...ds].sort()[0]; if (!checkOut && ds.length > 1) checkOut = [...ds].sort().find(d => d > checkIn) || '';
-  const ref = (t.match(/(?:(?:Booking|Reservation|Confirmation|Order)\s*(?:No\.?|number|ID|#|code)|予約番号|確認番号|예약\s*번호|订单号|預訂編號)\s*[:#：]?\s*([A-Z0-9\-]{5,})/i) || [])[1] || '';
-  const address = (lines.find(l => /(\d.*(street|st\.|road|rd\.|avenue|ave|-ku|ku,|chome|丁目|ward|市|区|구|로\s?\d|길|dong)|address)/i.test(l)) || '').replace(/^address\s*[:：]?\s*/i, '').slice(0, 120);
-  return { title: name.slice(0, 80), checkIn, checkOut, ref, address };
+  if (ci >= 0) checkIn = findDates(t.slice(ci))[0] || ''; if (co >= 0) checkOut = findDates(t.slice(co)).find(d => !checkIn || d > checkIn) || '';
+  const sorted = [...new Set(ds)].sort(); if (!checkIn && sorted.length) checkIn = sorted[0]; if (!checkOut) checkOut = sorted.find(d => d > checkIn) || '';
+  const nn = +(t.match(/(\d{1,2})\s*(?:nights?|泊|박|晚)/i) || [])[1];
+  if (checkIn && !checkOut && nn > 0) { const d = new Date(checkIn + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + nn); checkOut = d.toISOString().slice(0, 10); }
+  // times: "After 15:00 / from 15:00 / 15:00以降" is check-in; "Before 11:00 / until 11:00 / 11:00まで" is check-out
+  const TM = '([01]?\\d|2[0-3])[:：]([0-5]\\d)'; const hhmm = m => pad(+m[1]) + ':' + m[2];
+  const pick = res => { for (const re of res) { const m = t.match(re); if (m) return hhmm(m); } return ''; };
+  let checkInTime = pick([new RegExp('(?:after|from|since|earliest)\\s*:?\\s*' + TM, 'i'), new RegExp(TM + '\\s*(?:以降|から|부터|之后|以後)'), new RegExp('(?:check[\\s-]*in|チェックイン|체크인|入住)\\s*(?:time)?\\s*[:：]?\\s*' + TM, 'i')]);
+  let checkOutTime = pick([new RegExp('(?:before|until|by|latest|no later than)\\s*:?\\s*' + TM, 'i'), new RegExp(TM + '\\s*(?:まで|이전|까지|之前|以前)'), new RegExp('(?:check[\\s-]*out|チェックアウト|체크아웃|退房)\\s*(?:time)?\\s*[:：]?\\s*' + TM, 'i')]);
+  if (!checkInTime && ci >= 0) { const m = t.slice(ci, co > ci ? co : ci + 120).match(new RegExp(TM)); if (m) checkInTime = hhmm(m); }
+  if (!checkOutTime && co >= 0) { const m = t.slice(co, co + 120).match(new RegExp(TM)); if (m && hhmm(m) !== checkInTime) checkOutTime = hhmm(m); }
+  const ref = (t.match(/(?:(?:Booking|Reservation|Confirmation|Order|Itinerary)\s*(?:No\.?|number|ID|#|code)|予約番号|確認番号|예약\s*번호|订单号|預訂編號)\s*[:#：]?\s*([A-Z0-9][A-Z0-9.\-]{4,})/i) || [])[1]?.replace(/[.\-]+$/, '') || '';
+  const address = (lines.find(l => /(\d.*(street|st\.|road|rd\.|avenue|ave|-ku|ku,|chome|丁目|ward|市|区|구|로\s?\d|길|dong|jeju|tokyo|chiba)|(-si|-gu|-ro|-gil|-dong)\b.*\d|address)/i.test(l) && !/(check|booking|total|price)/i.test(l)) || '').replace(/^address\s*[:：]?\s*/i, '').slice(0, 120);
+  // total cost: prefer "total" lines; amount and currency on the same line or the next one
+  const strong = /(grand\s*total|total|amount\s*paid|you\s*paid|paid\s*online|payment\s*amount|price\s*paid|合計|総額|お支払(い)?金額|총\s*(결제\s*)?금액|결제\s*금액|합계|总价|总额|總額|訂單金額)/i;
+  const skip = /(per\s*night|\/\s*night|avg|average|nightly|deposit|discount|saved|coupon|points|tax(es)?\s*(and|&)\s*fees?\s*(not|excl)|room\s*rate)/i;
+  let amount = null, cur = '', bestTotal = false;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i]; if (!strong.test(l) || skip.test(l)) continue; const isTotal = /total|合計|総額|합계|总|總/i.test(l);
+    for (const src of [l, lines[i + 1] || '']) {
+      const c = curIn(src) || curIn(l); const vs = moneyIn(src.replace(/^.*?(total|paid|amount|price|合計|総額|금액|합계|总价|总额)/i, ''), c); if (!vs.length) continue;
+      const v = Math.max(...vs); if ((isTotal && !bestTotal) || (isTotal === bestTotal && (amount == null || v > amount))) { amount = v; cur = c || cur; bestTotal = isTotal; } break;
+    }
+  }
+  const roomRe = /\b(twin|double|single|triple|quad|family|suite|deluxe|superior|standard|executive|premier|king|queen|bunk|dorm(itory)?|japanese[- ]style|western[- ]style)\b|和室|洋室|ツイン|ダブル|シングル|トリプル|スイート|트윈|더블|싱글|스위트|패밀리|双床|大床|套房/i;
+  const notRoom = /(policy|cancel|price|total|tax|fee|paid|booking|confirm|details|¥|\$|₩|bed\s*type)/i;
+  // a "Room type: ..." line wins; otherwise the first line naming a kind of room
+  const labelled = lines.map(l => l.match(/^(?:room\s*type|room|客室タイプ|部屋タイプ|お部屋|객실\s*유형|객실|房型)\s*[:：]?\s+(.{3,80})$/i)).find(Boolean);
+  let room = (labelled ? labelled[1] : (lines.find(l => roomRe.test(l) && l.length < 90 && !notRoom.test(l)) || '')).replace(/\s{3,}.*$/, '').replace(/[>›]\s*$/, '').trim();
+  const nRooms = +(t.match(/(\d{1,2})\s*(?:rooms?\b|室|객실|間)/i) || [])[1]; if (room && nRooms > 1 && !/×\s*\d/.test(room)) room += ' ×' + nRooms;
+  return { title: name.slice(0, 80), checkIn, checkInTime, checkOut, checkOutTime, ref, address, room: room.slice(0, 80), amount, cur: cur || null };
 }
 let tessLoad = null;
 // Add-on libraries (receipt reading, Excel, PDF, zip) load only when needed, from one CDN, and only if their
 // fingerprint matches the exact published version: a tampered copy is refused by the browser.
-const LIBS = {tess: ['https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js', 'sha384-GJqSu7vueQ9qN0E9yLPb3Wtpd7OrgK8KmYzC8T1IysG1bcvxvIO4qtYR/D3A991F'],xlsx: ['https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js', 'sha384-vtjasyidUo0kW94K5MXDXntzOJpQgBKXmE7e2Ga4LG0skTTLeBi97eFAXsqewJjw'],zip: ['https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js', 'sha384-+mbV2IY1Zk/X1p/nWllGySJSUN8uMs+gUAN10Or95UBH0fpj6GfKgPmgC5EXieXG'],h2c: ['https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js', 'sha384-ZZ1pncU3bQe8y31yfZdMFdSpttDoPmOZg2wguVK9almUodir1PghgT0eY7Mrty8H'],jspdf: ['https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js', 'sha384-JcnsjUPPylna1s1fvi1u12X5qjY5OL56iySh75FdtrwhO/SWXgMjoVqcKyIIWOLk']};
+const LIBS = {pdf: ['https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js', 'sha384-/1qUCSGwTur9vjf/z9lmu/eCUYbpOTgSjmpbMQZ1/CtX2v/WcAIKqRv+U1DUCG6e'],pdfw: ['https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js', 'sha384-SnzOobpRMLXZ52iJvZm/C0fYw0OQemTXzTjIsdsfMcrCtCEe9qgzxTd3RSklO5x2'],tess: ['https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js', 'sha384-GJqSu7vueQ9qN0E9yLPb3Wtpd7OrgK8KmYzC8T1IysG1bcvxvIO4qtYR/D3A991F'],xlsx: ['https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js', 'sha384-vtjasyidUo0kW94K5MXDXntzOJpQgBKXmE7e2Ga4LG0skTTLeBi97eFAXsqewJjw'],zip: ['https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js', 'sha384-+mbV2IY1Zk/X1p/nWllGySJSUN8uMs+gUAN10Or95UBH0fpj6GfKgPmgC5EXieXG'],h2c: ['https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js', 'sha384-ZZ1pncU3bQe8y31yfZdMFdSpttDoPmOZg2wguVK9almUodir1PghgT0eY7Mrty8H'],jspdf: ['https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js', 'sha384-JcnsjUPPylna1s1fvi1u12X5qjY5OL56iySh75FdtrwhO/SWXgMjoVqcKyIIWOLk']};
 function loadScript(lib, globalName) {
   if (window[globalName]) return Promise.resolve(window[globalName]); const [src, sri] = LIBS[lib];
   return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.integrity = sri; s.crossOrigin = 'anonymous'; s.referrerPolicy = 'no-referrer'; s.onload = () => res(window[globalName]); s.onerror = () => rej(new Error('load ' + src)); document.head.appendChild(s); });
 }
-async function readImage(blob, lang, onProgress) {
+// Clean a photo up before reading it: make small text bigger, grey, and stretch the contrast.
+async function prepForOCR(blob) {
+  try {
+    const bmp = await createImageBitmap(blob); const s = Math.min(3, Math.max(1, 1800 / bmp.width));
+    const c = document.createElement('canvas'); c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+    const x = c.getContext('2d', { willReadFrequently: true }); x.imageSmoothingQuality = 'high'; x.drawImage(bmp, 0, 0, c.width, c.height); bmp.close?.();
+    const d = x.getImageData(0, 0, c.width, c.height), p = d.data, n = c.width * c.height, g = new Float32Array(n), hist = new Uint32Array(256);
+    for (let i = 0; i < n; i++) { const v = .299 * p[i * 4] + .587 * p[i * 4 + 1] + .114 * p[i * 4 + 2]; g[i] = v; hist[v | 0]++; }
+    let lo = 0, hi = 255, a = 0; for (; lo < 255 && (a += hist[lo]) < n * .01; lo++); a = 0; for (; hi > 0 && (a += hist[hi]) < n * .01; hi--);
+    const r = Math.max(1, hi - lo); let sum = 0;
+    for (let i = 0; i < n; i++) { const v = Math.max(0, Math.min(255, (g[i] - lo) * 255 / r)); g[i] = v; sum += v; }
+    const inv = sum / n < 110; // dark-mode screenshot: make it dark text on light
+    for (let i = 0; i < n; i++) { const v = inv ? 255 - g[i] : g[i]; p[i * 4] = p[i * 4 + 1] = p[i * 4 + 2] = v; p[i * 4 + 3] = 255; }
+    x.putImageData(d, 0, 0); return await new Promise(res => c.toBlob(b => res(b || blob), 'image/png'));
+  } catch (e) { return blob; }
+}
+// Reads photos. Mode '6' reads the page as one block, which keeps prices on the same line as the item
+// (the default mode often skips a receipt's price column). Returns the text and the lines with their text size.
+async function readImages(blobs, lang, onProgress, psm = '6') {
   const T = await (tessLoad ||= loadScript('tess', 'Tesseract').catch(e => { tessLoad = null; throw e; }));
-  const w = await T.createWorker(lang, 1, { logger: m => { if (m.status === 'recognizing text') onProgress(Math.round(m.progress * 100)); } });
-  try { const { data } = await w.recognize(blob); return data.text || ''; } finally { w.terminate(); }
+  let cur = 0; const w = await T.createWorker(lang, 1, { logger: m => { if (m.status === 'recognizing text') onProgress(cur, blobs.length, Math.round(m.progress * 100)); } });
+  try {
+    await w.setParameters({ tessedit_pageseg_mode: psm, preserve_interword_spaces: '1' });
+    const out = [];
+    for (; cur < blobs.length; cur++) {
+      const { data } = await w.recognize(await prepForOCR(blobs[cur]), {}, { text: true, blocks: true });
+      const lines = []; for (const b of data.blocks || []) for (const pa of b.paragraphs || []) for (const l of pa.lines || []) lines.push({ t: (l.text || '').trim(), h: (l.bbox?.y1 - l.bbox?.y0) || 0 });
+      out.push({ text: data.text || '', lines });
+    }
+    return out;
+  } finally { w.terminate(); }
+}
+async function readImage(blob, lang, onProgress) { return (await readImages([blob], lang, (i, n, p) => onProgress(p)))[0].text; }
+// PDFs: booking confirmations usually contain real text, which is read exactly (no guessing).
+// Pages that are just a scanned picture are turned into images for the photo reader.
+let pdfLoad = null;
+async function pdfRead(blob, maxPages = 6) {
+  const lib = await (pdfLoad ||= (async () => { await loadScript('pdfw', 'pdfjsWorker'); return loadScript('pdf', 'pdfjsLib'); })().catch(e => { pdfLoad = null; throw e; }));
+  lib.GlobalWorkerOptions.workerSrc = LIBS.pdfw[0];
+  const doc = await lib.getDocument({ data: new Uint8Array(await blob.arrayBuffer()), isEvalSupported: false, disableFontFace: true, useSystemFonts: false, cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/cmaps/', cMapPacked: true }).promise;
+  const texts = [], lines = [], images = [];
+  try {
+    for (let i = 1; i <= Math.min(doc.numPages, maxPages); i++) {
+      const pg = await doc.getPage(i); const tc = await pg.getTextContent(); const rows = [];
+      for (const it of tc.items) {
+        if (!it.str || !it.str.trim()) continue; const [a, b, c2, d, x, y] = it.transform; const h = Math.hypot(c2, d) || it.height || 10;
+        let r = rows.find(r => Math.abs(r.y - y) < Math.max(2, Math.min(r.h, h) * .5)); if (!r) rows.push(r = { y, h, parts: [] }); r.h = Math.max(r.h, h); r.parts.push({ x, s: it.str, w: it.width || 0 });
+      }
+      rows.sort((a, b) => b.y - a.y);
+      const ls = rows.map(r => { r.parts.sort((a, b) => a.x - b.x); let out = '', end = null; for (const q of r.parts) { const gap = end == null ? 0 : q.x - end; if (gap > r.h * 1.5) out += '   '; else if (gap > r.h * .2 && !/\s$/.test(out) && !/^\s/.test(q.s)) out += ' '; out += q.s; end = q.x + q.w; } return { t: out.trim(), h: r.h }; });
+      if (ls.map(l => l.t).join('').length < 25) {
+        const vp = pg.getViewport({ scale: 2 }); const cv = document.createElement('canvas'); cv.width = vp.width; cv.height = vp.height;
+        await pg.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise; images.push(await new Promise(r => cv.toBlob(r, 'image/jpeg', .9)));
+      } else { texts.push(ls.map(l => l.t).join('\n')); lines.push(...ls); }
+    }
+  } finally { doc.destroy(); }
+  return { texts, lines, images };
+}
+// Reads any mix of photos and PDFs. Returns the text of each file plus the biggest lines (likely names/titles).
+async function readFiles(files, lang, onProgress, psm = '6') {
+  const texts = [], lines = []; const imgs = []; let i = 0;
+  for (const f of files) {
+    if (isPdfFile(f)) { onProgress(i, files.length, 0); const r = await pdfRead(f); texts.push(...r.texts); lines.push(...r.lines); imgs.push(...r.images); }
+    else imgs.push(f); i++;
+  }
+  if (imgs.length) for (const r of await readImages(imgs, lang, (k, n, p) => onProgress(Math.min(files.length - 1, i - imgs.length + k), files.length, p), psm)) { texts.push(r.text); lines.push(...r.lines); }
+  const big = [...lines].filter(l => l.t).sort((a, b) => b.h - a.h).slice(0, 6).map(l => l.t);
+  return { texts, big, hadImages: imgs.length > 0 };
 }
 function ocrLang(curs) { const l = ['eng']; if (curs.includes('JPY')) l.push('jpn'); if (curs.includes('KRW')) l.push('kor'); if (curs.includes('CNY') || curs.includes('TWD') || curs.includes('HKD')) l.push(curs.includes('CNY') ? 'chi_sim' : 'chi_tra'); return l.slice(0, 3).join('+'); }
 
@@ -575,8 +709,8 @@ function mountWizard(root) {
     <p class="muted small" style="margin:0">Friends need the link <b>and</b> this password to ask to join, and you approve each person. Send the password separately from the link.</p></div>`;
   if (w.step === 4 || w.step === 5) {
     const kind = w.step === 4 ? 'flight' : 'stay'; const list = w.bookings.map((b, i) => ({ b, i })).filter(x => x.b.cat === kind);
-    body = `<p class="muted small">${kind === 'flight' ? 'Add a screenshot of your booking (trip.com, airline app or email) and the flights are read on your phone, or type them in. Check terminals and times after reading.' : 'Add a screenshot of each hotel booking, or type it in.'} You can skip this and add them later.</p>
-    <div class="scan"><label class="btn red">Read screenshot<input type="file" id="wocr" accept="image/*" hidden></label><button type="button" class="btn" id="wadd">Type it in</button></div><p class="status" id="wstat" style="margin-top:8px"></p>
+    body = `<p class="muted small">${kind === 'flight' ? 'Add your booking PDF or screenshots (trip.com, airline app or email) and the flights are read on your phone, or type them in. A PDF from the confirmation email reads best. Check terminals and times after reading.' : 'Add one booking at a time: its PDF (reads best) or all its screenshots together (up to 6). The hotel name, room type, check-in and check-out dates and times, booking number and total cost are read. Each room type you book becomes a room under the same hotel.'} You can skip this and add them later.</p>
+    <div class="scan"><label class="btn red">Read screenshots or PDF<input type="file" id="wocr" accept="image/*,application/pdf" multiple hidden></label><button type="button" class="btn" id="wadd">Type it in</button></div><p class="status" id="wstat" style="margin-top:8px"></p>
     <div class="bk" style="margin-top:10px">${list.map(({ b, i }) => bookingCard(b, `data-wi="${i}"`)).join('') || `<div class="empty">No ${kind === 'flight' ? 'flights' : 'hotels'} added yet.</div>`}</div>`;
   }
   if (w.step === 6) {
@@ -614,8 +748,8 @@ function mountWizard(root) {
     q('#wadd').onclick = () => bookingSheet(kind, {}, d => { w.bookings.push(d); render(); });
     root.querySelector('.bk').onclick = e => { const c = e.target.closest('[data-wi]'); if (!c) return; const i = +c.dataset.wi; bookingSheet(kind, w.bookings[i], d => { w.bookings[i] = d; render(); }, () => { w.bookings.splice(i, 1); render(); }); };
     q('#wocr').onchange = async e => {
-      const fl = e.target.files[0]; e.target.value = ''; if (!fl) return;
-      const got = await scanBooking(kind, fl, q('#wstat'), wizCurs()); if (S.wiz !== w) return;
+      const fls = [...e.target.files]; e.target.value = ''; if (!fls.length) return;
+      const got = await scanBooking(kind, fls, q('#wstat'), wizCurs()); if (S.wiz !== w) return;
       for (const d of got) w.bookings.push(d); if (got.length) render();
     };
   }
@@ -637,7 +771,7 @@ async function createTrip(w) {
   const trip = { name: w.name.trim(), start: w.start || '', end: w.end || '', filesUntil: filesUntilFor(w.end), countries: w.countries, rates, pax: w.pax, owner: S.uid, memberUids: [S.uid], members: [me], at: Date.now() };
   await S.store.createTrip(id, trip, w.pw.trim(), { name: trip.name, ownerName: me.name });
   for (const b of w.bookings) {
-    const { pend, ...d } = b; const files = await storeFiles(id, pend);
+    const { pend, ...d } = b; const files = await storeFiles(id, pend); if (Number(d.amount) > 0 && !d.paidBy) d.paidBy = me.id;
     S.store.setItem(id, null, { ...d, files, img: null, by: me.id, at: Date.now() });
   }
   upsertTrip({ id, name: trip.name, start: trip.start, end: trip.end, state: 'member' });
@@ -651,25 +785,47 @@ function bookingCard(b, attrs) {
   if (b.cat === 'flight') return `<button class="bkc" style="--c:${CATS.flight.c}" ${attrs}><div class="t">${esc(flightHead(b))}</div>
     <div class="leg">${legRow(hm(d.depart), [d.from, d.fromTerminal].filter(Boolean).join(' '), dshort(d.depart || b.date))}${legRow(hm(d.arrive), [d.to, d.toTerminal].filter(Boolean).join(' '), dshort(d.arrive))}</div>
     <div class="chips2">${d.ref ? `<span>Booking ${esc(d.ref)}</span>` : ''}${d.gate ? `<span>Gate ${esc(d.gate)}</span>` : ''}${b.id ? `<span class="${myFl(b.id).seatDone ? 'ok' : ''}">${myFl(b.id).seatDone ? 'Seat picked' : 'Seat not picked'}</span><span class="${myFl(b.id).checkinDone ? 'ok' : ''}">${myFl(b.id).checkinDone ? 'Checked in' : 'Not checked in'}</span>` : ''}${fileCount(b) ? `<span class="ok">${fileCount(b) > 1 ? fileCount(b) + ' files' : 'Ticket attached'}</span>` : ''}</div></button>`;
-  if (b.cat === 'stay') { const n = nights(d.checkIn, d.checkOut); return `<button class="bkc" style="--c:${CATS.stay.c}" ${attrs}><div class="t">${esc(b.title || 'Hotel')}</div><div class="nightband"><b>${esc(dshort(d.checkIn) || 'Dates TBC')}${d.checkOut ? ' → ' + esc(dshort(d.checkOut)) : ''}</b>${n ? `<span class="muted">${n} night${n > 1 ? 's' : ''}</span>` : ''}</div><div class="sub">${[d.address, d.ref ? 'Reservation ' + d.ref : '', fileCount(b) ? (fileCount(b) > 1 ? fileCount(b) + ' files' : '1 file') : ''].filter(Boolean).map(esc).join(' · ')}</div></button>`; }
+  if (b.cat === 'stay') { const n = nights(d.checkIn, d.checkOut); return `<button class="bkc" style="--c:${CATS.stay.c}" ${attrs}><div class="t">${esc(b.title || 'Hotel')}</div><div class="nightband"><b>${esc(dshort(d.checkIn) || 'Dates TBC')}${d.checkInTime ? ' ' + esc(d.checkInTime) : ''}${d.checkOut ? ' → ' + esc(dshort(d.checkOut)) + (d.checkOutTime ? ' ' + esc(d.checkOutTime) : '') : ''}</b>${n ? `<span class="muted">${n} night${n > 1 ? 's' : ''}</span>` : ''}</div><div class="sub">${[d.address, d.ref ? 'Reservation ' + d.ref : '', fileCount(b) ? (fileCount(b) > 1 ? fileCount(b) + ' files' : '1 file') : ''].filter(Boolean).map(esc).join(' · ')}</div></button>`; }
   return `<button class="bkc" style="--c:${(CATS[b.cat] || CATS.transport).c}" ${attrs}><div class="t">${esc(b.title)}</div><div class="sub">${esc([d.place || '', d.from && d.to ? d.from + ' → ' + d.to : '', d.depart ? dshort(d.depart) + ' ' + hm(d.depart) : (b.date ? dshort(b.date) : ''), d.ref ? 'Ref ' + d.ref : '', fileCount(b) ? (fileCount(b) > 1 ? fileCount(b) + ' tickets/files' : 'Ticket attached') : ''].filter(Boolean).join(' · '))}</div></button>`;
 }
 function legRow(time, place, date) { return `<span class="tm">${esc(time || '--:--')}</span><span class="pl">${esc(place || '')}</span><span class="dt">${esc(date)}</span>`; }
 function bookingFromFlight(f) { return { cat: 'flight', title: [f.flightNo, f.from && f.to ? f.from + ' → ' + f.to : ''].filter(Boolean).join(' '), date: (f.depart || '').slice(0, 10), time: hm(f.depart), amount: null, cur: 'SGD', rate: null, paidBy: '', split: { mode: 'none', ids: [], custom: {} }, details: Object.fromEntries(Object.entries(f).filter(([, v]) => v)), notes: '' }; }
-function bookingFromHotel(h) { return { cat: 'stay', title: h.title || 'Hotel', date: h.checkIn || '', time: '', amount: null, cur: 'SGD', rate: null, paidBy: '', split: { mode: 'none', ids: [], custom: {} }, details: Object.fromEntries(Object.entries({ checkIn: h.checkIn, checkOut: h.checkOut, address: h.address, ref: h.ref }).filter(([, v]) => v)), notes: '' }; }
-async function scanBooking(kind, file, st, curs) {
-  const blob = await shrink(file, 2000, .88); st.className = 'status busy'; st.textContent = 'Reading the screenshot on your phone… (first time downloads the reader)';
+function bookingFromHotel(h) { return { cat: 'stay', title: h.title || 'Hotel', date: h.checkIn || '', time: '', amount: h.amount || null, cur: h.cur || 'SGD', rate: null, paidBy: h.amount ? myId() : '', split: h.amount ? { mode: 'equal', ids: [], custom: {} } : { mode: 'none', ids: [], custom: {} }, details: Object.fromEntries(Object.entries({ checkIn: h.checkIn, checkInTime: h.checkInTime, checkOut: h.checkOut, checkOutTime: h.checkOutTime, address: h.address, ref: h.ref, room: h.room }).filter(([, v]) => v)), notes: '' }; }
+// Reads screenshots and/or PDFs. Hotels: everything picked is one booking, read together.
+// Flights: each file can hold several legs; repeats across files are merged.
+const MAX_SHOTS = 6;
+const fieldsFound = h => [h.title, h.checkIn, h.checkOut, h.ref, h.amount, h.room].filter(Boolean).length;
+async function scanBooking(kind, files, st, curs) {
+  files = [...(files || [])].filter(f => isPdfFile(f) || (/^image\//.test(f.type || '') && !/svg/i.test(f.type))).slice(0, MAX_SHOTS);
+  if (!files.length) { st.className = 'status'; st.textContent = 'Pick screenshots or PDFs.'; return []; }
+  const big = files.find(f => isPdfFile(f) && f.size > MAX_PDF); if (big) { st.className = 'status'; st.textContent = `${big.name} is over 5 MB. Try a smaller PDF or screenshots.`; return []; }
+  // what gets attached: each PDF as it is, each screenshot as a photo
+  const pend = []; for (const f of files) pend.push(await pendFrom(f)); // same order as files
+  if (!pend.some(Boolean)) { st.className = 'status'; st.textContent = 'Couldn’t open those files. Try screenshots saved as photos, or a PDF.'; return []; }
+  const n = files.length, lang = ocrLang(curs || []);
+  st.className = 'status busy'; st.textContent = `Reading ${n > 1 ? n + ' files' : files[0] && isPdfFile(files[0]) ? 'the PDF' : 'the screenshot'} on your phone… (first time downloads the reader)`;
+  const prog = (i, all, p) => { st.textContent = all > 1 ? `Reading file ${i + 1} of ${all}… ${p}%` : `Reading… ${p}%`; };
   try {
-    const text = await readImage(blob, ocrLang(curs || []), p => { st.textContent = `Reading… ${p}%`; });
     if (kind === 'flight') {
-      const legs = parseFlights(text).filter(l => l.flightNo);
-      st.className = 'status'; st.textContent = legs.length ? `Found ${legs.length} flight${legs.length > 1 ? 's' : ''}. Tap each to check the times and terminals.` : 'Couldn’t find flights in that. Try a clearer screenshot or type them in.';
-      return legs.map(l => ({ ...bookingFromFlight(l), pend: [{ blob, name: 'Booking screenshot.jpg', mime: 'image/jpeg' }] }));
+      const per = []; for (const f of files) per.push(await readFiles([f], lang, prog));
+      let legs = mergeLegs(per.map(r => r.texts.join('\n')));
+      if (!legs.length && per.some(r => r.hadImages)) { const again = []; for (const f of files) again.push(await readFiles([f], lang, prog, '3')); legs = mergeLegs(again.map(r => r.texts.join('\n'))); }
+      st.className = 'status'; st.textContent = legs.length ? `Found ${legs.length} flight${legs.length > 1 ? 's' : ''}. Tap each to check the times and terminals.` : 'Couldn’t find flights in that. Try the booking PDF, clearer screenshots, or type them in.';
+      return legs.map(x => ({ ...bookingFromFlight(x.l), pend: [...x.shots].map(i => pend[i]).filter(Boolean) }));
     }
-    const h = parseHotel(text); st.className = 'status';
-    st.textContent = h.title || h.checkIn ? 'Read the booking. Tap it to check the details.' : 'Couldn’t read much from that. Tap the new hotel to fill it in.';
-    return [{ ...bookingFromHotel(h), pend: [{ blob, name: 'Booking screenshot.jpg', mime: 'image/jpeg' }] }];
-  } catch (x) { st.className = 'status'; st.textContent = 'Couldn’t read the screenshot here (needs signal the first time). Please type it in.'; return []; }
+    let r = await readFiles(files, lang, prog); let h = parseHotel(r.texts.join('\n'), r.big);
+    if (fieldsFound(h) < 4 && r.hadImages) { const r2 = await readFiles(files, lang, prog, '3'); const h2 = parseHotel(r2.texts.join('\n'), r2.big); if (fieldsFound(h2) > fieldsFound(h)) h = h2; }
+    st.className = 'status';
+    const got = [h.title && 'name', h.room && 'room type', h.checkIn && 'check-in', h.checkOut && 'check-out', h.ref && 'booking no.', h.amount && 'total cost'].filter(Boolean);
+    st.textContent = got.length ? `Read the ${got.join(', ')}. Tap the hotel to check everything.` : 'Couldn’t read much from that. Tap the new hotel to fill it in.';
+    return [{ ...bookingFromHotel(h), pend: pend.filter(Boolean) }];
+  } catch (x) { console.warn(x); st.className = 'status'; st.textContent = 'Couldn’t read those here (needs signal the first time). Please type it in.'; return []; }
+}
+function mergeLegs(texts) {
+  const all = parseFlights(texts.join('\n')); const legs = [];
+  texts.forEach((tx, i) => { for (const l of parseFlights(tx).filter(l => l.flightNo)) { const same = legs.find(x => x.l.flightNo === l.flightNo && (x.l.depart || '').slice(0, 10) === (l.depart || '').slice(0, 10)); if (same) { same.shots.add(i); for (const k in l) if (!same.l[k] && l[k]) same.l[k] = l[k]; } else legs.push({ l, shots: new Set([i]) }); } });
+  for (const x of legs) { x.l.ref = x.l.ref || all[0]?.ref || ''; x.l.pnr = x.l.pnr || all[0]?.pnr || ''; }
+  return legs;
 }
 function bookingSheet(kind, b, onSave, onDelete) {
   const add = [...((b && b.pend) || [])]; b = JSON.parse(JSON.stringify({ ...(b || {}), pend: undefined })); const d = b.details || {}; const keep = filesOf(b);
@@ -677,6 +833,7 @@ function bookingSheet(kind, b, onSave, onDelete) {
   openSheet(`<form class="form" id="bf" novalidate><h2>${kind === 'flight' ? 'Flight' : kind === 'stay' ? 'Hotel' : kind === 'activity' ? 'Activity' : 'Transport'}</h2>
   ${kind !== 'flight' ? `<label>${kind === 'stay' ? 'Hotel name' : 'What'}<input name="title" value="${esc(b.title || '')}"></label>` : ''}
   <div class="row">${fields.map(([k, l, ty]) => `<label>${l}<input data-d="${k}" type="${ty || 'text'}" value="${esc(ty === 'datetime-local' ? String(d[k] || '').slice(0, 16) : d[k] || '')}" ${kind === 'flight' && (k === 'from' || k === 'to') ? 'maxlength="40" style="text-transform:uppercase"' : ''}></label>`).join('')}</div>
+  ${costBox(b, kind)}
   <label>Notes<textarea name="notes" rows="2">${esc(b.notes || '')}</textarea></label><div id="batt"></div>
   <p class="err" id="berr"></p><div class="actions">${onDelete ? '<button type="button" class="btn danger" id="bdel">Remove</button>' : ''}<span class="sp"></span><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary">Save</button></div></form>`, sh => {
     const del = sh.querySelector('#bdel'); if (del) del.onclick = () => { closeSheet(); onDelete(); };
@@ -686,16 +843,42 @@ function bookingSheet(kind, b, onSave, onDelete) {
       const title = kind === 'flight' ? [det.flightNo, det.from && det.to ? det.from + ' → ' + det.to : ''].filter(Boolean).join(' ') : (sh.querySelector('[name=title]').value.trim());
       if (!title) { sh.querySelector('#berr').textContent = kind === 'flight' ? 'Add at least the flight number.' : 'Add a name.'; return; }
       const date = kind === 'stay' ? det.checkIn || '' : (det.depart || '').slice(0, 10);
-      closeSheet(); onSave({ cat: kind, amount: null, cur: 'SGD', rate: null, paidBy: '', split: { mode: 'none', ids: [], custom: {} }, ...b, title, date, time: kind === 'stay' ? '' : hm(det.depart), details: det, notes: sh.querySelector('[name=notes]').value.trim(), files: keep, pend: add });
+      const amt = num(sh.querySelector('[name=bamt]').value); const cost = amt > 0 ? { amount: amt, cur: sh.querySelector('[name=bcur]').value, paidBy: sh.querySelector('[name=bpaid]')?.value || '', split: whoSplit(sh) } : { amount: null, split: { mode: 'none', ids: [], custom: {} } };
+      if (kind === 'stay') { const who = [...sh.querySelectorAll('[name=bwho]')]; if (who.length) det.who = who.filter(x => x.checked).map(x => x.value); if (b.details?.shareAll) det.shareAll = true; }
+      closeSheet(); onSave({ cat: kind, amount: null, cur: 'SGD', rate: null, paidBy: '', split: { mode: 'none', ids: [], custom: {} }, ...b, ...cost, title, date, time: kind === 'stay' ? '' : hm(det.depart), details: det, notes: sh.querySelector('[name=notes]').value.trim(), files: keep, pend: add });
     };
   });
 }
-// in a trip: add bookings from a screenshot, review, save
-async function addBookingsInTrip(kind, file) {
-  const st = { className: '', textContent: '' }; toast('Reading the screenshot…');
-  const got = await scanBooking(kind, file, st, curList()); toast(st.textContent);
+// Cost fields on a booking: total, currency, who paid and whether to split it equally between everyone.
+// Hotel rooms: the cost is split between the people staying in that room. Everything else: split equally or not at all.
+function whoSplit(sh) {
+  const who = [...sh.querySelectorAll('[name=bwho]')];
+  if (who.length) { const ids = who.filter(x => x.checked).map(x => x.value); return ids.length ? { mode: 'equal', ids, custom: {} } : { mode: 'none', ids: [], custom: {} }; }
+  return sh.querySelector('[name=bsplit]')?.checked ? { mode: 'equal', ids: [], custom: {} } : { mode: 'none', ids: [], custom: {} };
+}
+function costBox(b, kind) {
+  const curs = [...new Set([...(S.wiz ? ['SGD', ...wizCurs()] : [...curList(), 'SGD']), ...(b.cur ? [b.cur] : [])])];
+  const payers = S.wiz ? [] : active(); const paid = b.paidBy || myId();
+  if (kind === 'stay' && payers.length) {
+    const ids = b.details?.who?.length ? b.details.who : b.split?.mode === 'equal' && b.split.ids?.length ? b.split.ids : payers.map(m => m.id);
+    return `<fieldset><legend>Room cost (optional)</legend><div class="row"><label>Amount<input name="bamt" inputmode="decimal" value="${Number(b.amount) > 0 ? esc(b.amount) : ''}" placeholder="0"></label>
+    <label>Currency<select name="bcur">${curs.map(c => `<option ${c === (b.cur || curs[0]) ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label></div>
+    <label>Paid by<select name="bpaid">${payers.map(m => `<option value="${esc(m.id)}" ${m.id === paid ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select></label>
+    <p class="small" style="margin:6px 0 2px"><b>Who’s staying in this room?</b> ${b.details?.shareAll ? 'This hotel’s total is shared by everyone staying there, so the cost is shared with the other rooms.' : 'The room cost is split between them.'}</p>
+    <div class="who">${payers.map(m => `<label class="tog"><input type="checkbox" name="bwho" value="${esc(m.id)}" ${ids.includes(m.id) ? 'checked' : ''}> ${esc(m.name)}</label>`).join('')}</div></fieldset>`;
+  }
+  return `<fieldset><legend>Total cost (optional)</legend><div class="row"><label>Amount<input name="bamt" inputmode="decimal" value="${Number(b.amount) > 0 ? esc(b.amount) : ''}" placeholder="0"></label>
+    <label>Currency<select name="bcur">${curs.map(c => `<option ${c === (b.cur || curs[0]) ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label></div>
+    ${payers.length ? `<label>Paid by<select name="bpaid">${payers.map(m => `<option value="${esc(m.id)}" ${m.id === paid ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select></label>` : '<p class="muted small" style="margin:0">Paid by you.</p>'}
+    <label class="tog"><input type="checkbox" name="bsplit" ${!b.split || b.split.mode !== 'none' || !(Number(b.amount) > 0) ? 'checked' : ''}> Split equally between everyone</label>
+    ${kind === 'stay' ? '<p class="muted small" style="margin:4px 0 0">After people join, open the room to pick who’s staying in it.</p>' : ''}</fieldset>`;
+}
+// in a trip: add bookings from screenshots, review, save
+async function addBookingsInTrip(kind, files) {
+  const st = { className: '', textContent: '' }; toast(files.length > 1 ? `Reading ${files.length} files…` : 'Reading…');
+  const got = await scanBooking(kind, files, st, curList()); toast(st.textContent);
   if (!got.length) { bookingSheet(kind, {}, d => saveBooking(d)); return; }
-  const review = () => openSheet(`<div class="form"><h2>Check ${got.length > 1 ? 'these' : 'this'}</h2><p class="muted small" style="margin:0">Read from your screenshot. Tap to fix anything, then add.</p><div class="bk" id="rv">${got.map((b, i) => bookingCard(b, `data-ri="${i}"`)).join('')}</div>
+  const review = () => openSheet(`<div class="form"><h2>Check ${got.length > 1 ? 'these' : 'this'}</h2><p class="muted small" style="margin:0">Read from your screenshots. Tap to check and fix anything, then add.</p><div class="bk" id="rv">${got.map((b, i) => bookingCard(b, `data-ri="${i}"`)).join('')}</div>
     <div class="actions"><span class="sp"></span><button class="btn" data-act="close">Cancel</button><button class="btn primary" id="radd">Add ${got.length > 1 ? 'all' : ''}</button></div></div>`, sh => {
     sh.querySelector('#rv').onclick = e => { const c = e.target.closest('[data-ri]'); if (!c) return; const i = +c.dataset.ri; bookingSheet(kind, got[i], d => { got[i] = d; review(); }, () => { got.splice(i, 1); if (got.length) review(); }); };
     sh.querySelector('#radd').onclick = async () => { closeSheet(); for (const b of got) await saveBooking(b); toast(`Added ${got.length} ${kind === 'flight' ? 'flight' : 'hotel'}${got.length > 1 ? 's' : ''}`); };
@@ -732,9 +915,42 @@ function flightSheet(it) {
     const fe = sh.querySelector('#fedit'); if (fe) fe.onclick = () => { closeSheet(); editItem(it); };
   });
 }
+const staying = it => { const sp = it.split || {}; if (!(Number(it.amount) > 0) && sp.mode !== 'equal') return ''; if (sp.mode === 'none') return 'Not split'; return sp.mode === 'equal' && sp.ids?.length ? sp.ids.map(nameOf).join(', ') : 'Everyone'; };
+const roomWho = r => r.details?.who?.length ? r.details.who : (r.split?.mode === 'equal' && r.split.ids?.length ? r.split.ids : active().map(m => m.id));
+const hotelShared = g => g.rooms.length > 1 && g.rooms.every(r => r.details?.shareAll);
+// Apply the hotel's choice to every room: by room (each room's people) or the whole total shared by everyone staying there.
+async function setHotelMode(g, all) {
+  if (!g.rooms.every(canEditItem)) return toast('Only the trip creator, or whoever added all these rooms, can change this.');
+  const everyone = [...new Set(g.rooms.flatMap(roomWho))];
+  for (const r of g.rooms) {
+    const who = roomWho(r); const ids = all ? everyone : who;
+    await S.store.updItem(S.tripId, r.id, { details: { ...(r.details || {}), who, shareAll: !!all }, split: Number(r.amount) > 0 ? { mode: 'equal', ids, custom: {} } : r.split || { mode: 'none', ids: [], custom: {} } });
+  }
+  toast(all ? 'The hotel total is now shared by everyone staying there.' : 'Each room is now split between the people in it.');
+}
+const itemLabel = i => (i.title || CATS[i.cat]?.l || '') + (i.cat === 'stay' && i.details?.room ? ' · ' + i.details.room : '');
+// One card per hotel, with each room type booked under it.
+const hotelKey = s => (s.title || 'hotel').toLowerCase().replace(/[^a-z0-9\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]+/g, '');
+function hotelGroups(stays) { const gs = []; for (const s of stays) { let g = gs.find(g => g.k === hotelKey(s)); if (!g) gs.push(g = { k: hotelKey(s), rooms: [] }); g.rooms.push(s); } return gs; }
+function hotelGroupCard(g) {
+  const r0 = g.rooms[0], ds = g.rooms.map(r => r.details || {}); const ins = ds.map(d => d.checkIn).filter(Boolean).sort(), outs = ds.map(d => d.checkOut).filter(Boolean).sort();
+  const first = ds.find(d => d.checkIn === ins[0]) || {}, last = ds.find(d => d.checkOut === outs[outs.length - 1]) || {};
+  const n = nights(ins[0], outs[outs.length - 1]); const addr = ds.map(d => d.address).find(Boolean) || '';
+  const totals = {}; for (const r of g.rooms) if (Number(r.amount) > 0) totals[r.cur] = (totals[r.cur] || 0) + Number(r.amount);
+  const sameDates = r => (r.details?.checkIn || '') === (ins[0] || '') && (r.details?.checkOut || '') === (outs[outs.length - 1] || '');
+  return `<div class="hgroup"><div class="hg-h"><div class="t">${esc(r0.title || 'Hotel')}</div>
+    <div class="nightband"><b>${esc(dshort(ins[0]) || 'Dates TBC')}${first.checkInTime ? ' ' + esc(first.checkInTime) : ''}${outs.length ? ' → ' + esc(dshort(outs[outs.length - 1])) + (last.checkOutTime ? ' ' + esc(last.checkOutTime) : '') : ''}</b>${n ? `<span>${n} night${n > 1 ? 's' : ''}</span>` : ''}</div>
+    ${addr ? `<div class="sub">${esc(addr)}</div>` : ''}</div>
+    ${g.rooms.map(r => `<button class="hg-room" data-act="hotel" data-id="${esc(r.id)}"><span class="rt">${esc(r.details?.room || 'Room')}${sameDates(r) ? '' : ` <span class="muted">${esc(dshort(r.details?.checkIn))}–${esc(dshort(r.details?.checkOut))}</span>`}</span>
+      <span class="rw">${esc((r.details?.shareAll ? roomWho(r).map(nameOf).join(', ') : staying(r)) || (r.details?.ref ? 'No. ' + r.details.ref : 'Tap to add cost and who’s staying'))}${filesOf(r).length ? ' · ' + filesOf(r).length + ' file' + (filesOf(r).length > 1 ? 's' : '') : ''}</span>
+      <span class="ra">${Number(r.amount) > 0 ? esc(fmt(Number(r.amount), r.cur)) : ''}</span></button>`).join('')}
+    ${g.rooms.length > 1 ? `<div class="hg-mode"><div class="seg">${[['room', 'Split by room'], ['all', 'Share hotel total']].map(([v, l]) => `<button type="button" data-act="hmode" data-v="${v}" data-id="${esc(r0.id)}" class="${(v === 'all') === hotelShared(g) ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <p class="muted small" style="margin:6px 0 0">${hotelShared(g) ? (() => { const ppl = [...new Set(g.rooms.flatMap(roomWho))]; return `All rooms added up and shared equally by ${esc(ppl.map(nameOf).join(', '))}${Object.keys(totals).length ? ' (' + Object.entries(totals).map(([c, v]) => esc(fmt(v / Math.max(1, ppl.length), c))).join(' + ') + ' each)' : ''}.`; })() : 'Each room’s cost is split between the people staying in it.'}</p></div>` : ''}
+    <div class="hg-f"><span>${g.rooms.length} room${g.rooms.length > 1 ? 's' : ''}${Object.keys(totals).length ? ' · Total ' + Object.entries(totals).map(([c, v]) => esc(fmt(v, c))).join(' + ') : ''}</span><button class="linkbtn" data-act="addroom" data-id="${esc(r0.id)}">+ Add room</button></div></div>`;
+}
 function hotelSheet(it) {
   const d = it.details || {}; const n = nights(d.checkIn, d.checkOut);
-  const rows = [['Check-in', d.checkIn ? dlong(d.checkIn) : ''], ['Check-out', d.checkOut ? dlong(d.checkOut) : ''], ['Nights', n || ''], ['Address', d.address], ['Reservation no.', d.ref], ['Room', d.room], ['Phone', d.phone], ['Cost', Number(it.amount) > 0 ? fmt(Number(it.amount), it.cur) : ''], ['Notes', it.notes]].filter(r => r[1]);
+  const rows = [['Check-in', d.checkIn ? dlong(d.checkIn) + (d.checkInTime ? ', from ' + d.checkInTime : '') : ''], ['Check-out', d.checkOut ? dlong(d.checkOut) + (d.checkOutTime ? ', by ' + d.checkOutTime : '') : ''], ['Nights', n || ''], ['Address', d.address], ['Reservation no.', d.ref], ['Room type', d.room], ['Staying', staying(it)], ['Phone', d.phone], ['Cost', Number(it.amount) > 0 ? fmt(Number(it.amount), it.cur) + (it.paidBy ? ', paid by ' + nameOf(it.paidBy) : '') : ''], ['Notes', it.notes]].filter(r => r[1]);
   const q = encodeURIComponent([it.title, d.address].filter(Boolean).join(' '));
   openSheet(`<div class="form"><h2>${esc(it.title)}</h2><dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
     <div class="row"><a class="btn" href="https://www.google.com/maps/search/?api=1&query=${q}" target="_blank" rel="noopener">Open in Maps</a>${canEditItem(it) ? '<button class="btn" id="hedit">Edit or add cost</button>' : ''}</div>${canEditItem(it) ? '' : lockNote(it)}
@@ -796,14 +1012,14 @@ function overviewView() {
   <div class="cur">${Object.entries(byCur).map(([c, v]) => `<span>${esc(fmt(v, c))}</span>`).join('') || '<span>Nothing logged yet</span>'}</div>
   <div class="stats"><div class="stat"><span class="muted small">Per person (avg)</span><b>${fmt(mem.length ? total / mem.length : 0, 'SGD')}</b></div><div class="stat"><span class="muted small">${mine != null ? 'Your share' : 'Entries'}</span><b>${mine != null ? fmt(mine, 'SGD') : its.filter(i => Number(i.amount) > 0).length}</b></div></div>
   ${missing ? `<p class="small" style="color:var(--neg);margin:10px 0 0">${missing} entr${missing > 1 ? 'ies have' : 'y has'} no exchange rate, so not counted.</p>` : ''}</div>`;
-  h += `<div class="sech"><h2>Flights</h2>${isOwner() ? `<label class="linkbtn">+ Screenshot<input type="file" accept="image/*" hidden data-scan="flight"></label><button class="linkbtn" data-act="addbk" data-k="flight">+ Type</button>` : '<span class="muted small">Set by the trip creator</span>'}</div>`;
+  h += `<div class="sech"><h2>Flights</h2>${isOwner() ? `<label class="linkbtn">+ Screenshots/PDF<input type="file" accept="image/*,application/pdf" multiple hidden data-scan="flight"></label><button class="linkbtn" data-act="addbk" data-k="flight">+ Type</button>` : '<span class="muted small">Set by the trip creator</span>'}</div>`;
   h += flights.length ? `<div class="bk">${flights.map(f => bookingCard(f, `data-act="flight" data-id="${esc(f.id)}"`)).join('')}</div>` : `<div class="empty">No flights yet.${isOwner() ? '' : ' The trip creator adds them.'}</div>`;
   h += `<div class="sech"><h2>Trains & transport</h2><button class="linkbtn" data-act="addbk" data-k="transport">+ Add</button></div>`;
   h += trans.length ? `<div class="bk">${trans.map(f => bookingCard(f, `data-act="transport" data-id="${esc(f.id)}"`)).join('')}</div>` : `<div class="empty">No trains or transfers yet. Add one with its PDF or screenshot ticket.</div>`;
   h += `<div class="sech"><h2>Activities & tickets</h2><button class="linkbtn" data-act="addbk" data-k="activity">+ Add</button></div>`;
   h += acts.length ? `<div class="bk">${acts.map(f => bookingCard(f, `data-act="activity" data-id="${esc(f.id)}"`)).join('')}</div>` : `<div class="empty">No activities yet. Add one with its PDF or screenshot ticket, e.g. a theme park, museum or show.</div>`;
-  h += `<div class="sech"><h2>Hotels</h2><label class="linkbtn">+ Screenshot<input type="file" accept="image/*" hidden data-scan="stay"></label><button class="linkbtn" data-act="addbk" data-k="stay">+ Type</button></div>`;
-  h += stays.length ? `<div class="bk">${stays.map(s => bookingCard(s, `data-act="hotel" data-id="${esc(s.id)}"`)).join('')}</div>` : `<div class="empty">No hotels yet.</div>`;
+  h += `<div class="sech"><h2>Hotels</h2><label class="linkbtn">+ Screenshots/PDF<input type="file" accept="image/*,application/pdf" multiple hidden data-scan="stay"></label><button class="linkbtn" data-act="addbk" data-k="stay">+ Type</button></div>`;
+  h += stays.length ? `<div class="bk">${hotelGroups(stays).map(hotelGroupCard).join('')}</div>` : `<div class="empty">No hotels yet. Add each booking (PDF or screenshots); different room types at the same hotel are grouped together.</div>`;
   const ck = Object.keys(CATS).filter(k => cats[k] > 0);
   if (ck.length) { const mx = Math.max(...ck.map(k => cats[k])); h += `<h2>Where it went</h2><div class="bars">${ck.sort((a, c) => cats[c] - cats[a]).map(k => `<div class="bar" style="--c:${CATS[k].c}"><span>${CATS[k].l}</span><i style="width:${Math.max(2, cats[k] / mx * 100)}%"></i><b>${fmt(cats[k], 'SGD')}</b></div>`).join('')}</div>`; }
   return h + '<p style="height:8px"></p>';
@@ -847,7 +1063,7 @@ function statementRows() {
     if (i.cat === 'payment') { h += `<button class="tx pay" data-act="payinfo" data-id="${esc(i.id)}"><span class="d">${esc(nameOf(i.from))} paid ${esc(nameOf(i.to))}</span><span class="a">${fmt(Number(i.amount), 'SGD')}</span><span class="m">Transfer</span><span class="s"></span></button>`; continue; }
     const sp = i.split || {}; const n = sp.mode === 'custom' ? Object.values(sp.custom || {}).filter(v => Number(v) > 0).length : (sp.ids?.length || active().length);
     const who = sp.mode === 'none' ? 'Not split' : `${nameOf(i.paidBy)} paid · ${sp.mode === 'custom' ? 'custom split' : 'split ' + n}`;
-    h += `<button class="tx" data-act="edit" data-id="${esc(i.id)}" style="--c:${(CATS[i.cat] || CATS.other).c}"><span class="d"><span class="tag"></span>${esc(i.title || CATS[i.cat]?.l)}</span><span class="a">${fmt(Number(i.amount), i.cur)}</span>
+    h += `<button class="tx" data-act="edit" data-id="${esc(i.id)}" style="--c:${(CATS[i.cat] || CATS.other).c}"><span class="d"><span class="tag"></span>${esc(itemLabel(i))}</span><span class="a">${fmt(Number(i.amount), i.cur)}</span>
     <span class="m">${esc((CATS[i.cat] || CATS.other).l)} · ${esc(who)}${filesOf(i).length ? ' · ' + (filesOf(i).length > 1 ? filesOf(i).length + ' files' : filesOf(i)[0].mime === 'application/pdf' ? 'PDF' : 'photo') : ''}</span><span class="s">${i.cur !== 'SGD' && S.showSGD ? (s == null ? 'no rate' : '≈ ' + fmt(s, 'SGD')) : ''}</span></button>`;
   }
   return h + (f.cat === 'payment' ? '' : `<div class="tot"><span>${filtered ? 'Total shown' : 'Trip total'}</span><span>${fmt(total, 'SGD')}</span></div>`);
@@ -959,14 +1175,14 @@ function tripEditSheet() {
 /* ---------- Log tab (entry form) ---------- */
 function mountLog(root) {
   const t = S.trip; const mem = members(); const act = active(); const pre = S.edit || {}; const editing = !!pre.id;
-  const it = JSON.parse(JSON.stringify(Object.assign({ cat: 'food', title: '', date: defDate(), time: '', amount: '', cur: curList()[0] || 'SGD', rate: null, paidBy: myId() || act[0]?.id || '', split: { mode: 'equal', ids: act.map(m => m.id), custom: {} }, details: {}, notes: '', img: null }, pre)));
+  const it = JSON.parse(JSON.stringify(Object.assign({ cat: 'food', title: '', date: defDate(), time: nowHM(), amount: '', cur: curList()[0] || 'SGD', rate: null, paidBy: myId() || act[0]?.id || '', split: { mode: 'equal', ids: act.map(m => m.id), custom: {} }, details: {}, notes: '', img: null }, pre)));
   if (!it.split || !it.split.mode) it.split = { mode: 'equal', ids: act.map(m => m.id), custom: {} };
   if (editing && it.split.mode === 'none' && !(Number(it.amount) > 0) && (it.cat === 'flight' || it.cat === 'stay' || it.cat === 'transport')) it.split = { mode: 'equal', ids: act.map(m => m.id), custom: {} }, it.paidBy = it.paidBy || myId() || act[0]?.id || '';
-  it.split.custom = it.split.custom || {}; it.split.ids = it.split.ids || act.map(m => m.id); it.details = it.details || {}; if (!CATS[it.cat]) it.cat = 'other';
+  it.split.custom = it.split.custom || {}; it.split.ids = it.split.ids?.length ? it.split.ids : act.map(m => m.id); it.details = it.details || {}; if (!CATS[it.cat]) it.cat = 'other';
   const keep = filesOf(it), add = [], drop = [];
   const curs = [...new Set([...curList(), 'SGD', it.cur].filter(Boolean))];
   const payers = mem.filter(m => !m.left || m.id === it.paidBy);
-  root.innerHTML = `${editing ? `<div class="editing"><span>Editing: ${esc(it.title || 'entry')}</span><button class="linkbtn" id="fcancel">Cancel</button></div>` : `<div class="scan"><label class="btn red">Read receipt<input type="file" id="ocr" accept="image/*" hidden></label><label class="btn">Take photo<input type="file" id="ocrcam" accept="image/*" capture="environment" hidden></label></div><p class="status" id="ocrstat" style="margin-top:8px">Snap a receipt and the amount, date and currency are filled in for you to check.</p>`}
+  root.innerHTML = `${editing ? `<div class="editing"><span>Editing: ${esc(it.title || 'entry')}</span><button class="linkbtn" id="fcancel">Cancel</button></div>` : `<div class="scan"><label class="btn red">Read receipt<input type="file" id="ocr" accept="image/*,application/pdf" multiple hidden></label><label class="btn">Take photo<input type="file" id="ocrcam" accept="image/*" capture="environment" hidden></label></div><p class="status" id="ocrstat" style="margin-top:8px">Pick receipt photos or PDFs (several if one receipt is long) and the total, date, currency and items are filled in for you to check. Tip: photograph the receipt flat, in good light, filling the screen.</p>`}
   <form class="form" id="f" novalidate style="margin-top:14px">
   <div class="seg" id="fcat">${Object.entries(CATS).filter(([k]) => k !== 'flight' || isOwner() || it.cat === 'flight').map(([k, c]) => `<button type="button" data-c="${k}" class="${k === it.cat ? 'on' : ''}">${c.l}</button>`).join('')}</div>
   <label>What was it<input name="title" value="${esc(it.title)}" placeholder="e.g. Dinner at Ichiran" autocomplete="off"></label>
@@ -1021,19 +1237,23 @@ function mountLog(root) {
   rateline(); splitbox(); detbox(); imgrow = attachEditor(q('#imgrow'), keep, add, drop, null, canDelFile);
   const cancel = q('#fcancel'); if (cancel) cancel.onclick = () => { const b = S.back || 'statement'; S.edit = null; setTab(b === 'log' ? 'statement' : b); };
   const ocrIn = async e => {
-    const fl = e.target.files[0]; e.target.value = ''; if (!fl) return; const st = q('#ocrstat');
-    const pb = await pendFrom(fl); if (!pb || pb.mime !== 'image/jpeg') { toast('That isn’t a photo Splitwiser can read.'); return; } add.push(pb); imgrow(); const newBlob = pb.blob;
-    const c = F('cur').value; st.className = 'status busy'; st.textContent = 'Reading the receipt on your phone… (first time downloads the reader)';
+    const fls = [...e.target.files].slice(0, Math.max(1, 8 - keep.length - add.length)); e.target.value = ''; if (!fls.length) return; const st = q('#ocrstat');
+    const readable = []; for (const fl of fls) { if (isPdfFile(fl) && fl.size > MAX_PDF) { toast(`${fl.name} is over 5 MB.`); continue; } const pb = await pendFrom(fl); if (!pb) continue; add.push(pb); readable.push(isPdfFile(fl) ? pb.blob : pb.blob); }
+    imgrow(); if (!readable.length) { toast('Only photos and PDFs can be read.'); return; }
+    const c = F('cur').value; st.className = 'status busy'; st.textContent = 'Reading on your phone… (first time downloads the reader)';
     try {
-      const text = await readImage(newBlob, ocrLang(c === '__new' ? curList() : [c, ...curList()]), p => { st.textContent = `Reading… ${p}%`; });
-      const r = parseReceipt(text, c === '__new' ? 'SGD' : c);
+      const lang = ocrLang(c === '__new' ? curList() : [c, ...curList()]); const prog = (i, n, p) => { st.textContent = n > 1 ? `Reading ${i + 1} of ${n}… ${p}%` : `Reading… ${p}%`; };
+      let rd = await readFiles(readable, lang, prog); let r = parseReceipt(rd.texts.join('\n'), c === '__new' ? 'SGD' : c);
+      if (r.amount == null && rd.hadImages) { rd = await readFiles(readable, lang, prog, '3'); const r2 = parseReceipt(rd.texts.join('\n'), c === '__new' ? 'SGD' : c); if (r2.amount != null) r = r2; }
       if (r.amount != null) F('amount').value = r.amount;
-      if (r.cur && [...F('cur').options].some(o => o.value === r.cur)) { F('cur').value = r.cur; it.rate = null; rateline(); }
-      if (r.date) F('date').value = r.date; if (r.time) F('time').value = r.time;
+      if (r.cur && ![...F('cur').options].some(o => o.value === r.cur)) F('cur').insertAdjacentHTML('afterbegin', `<option>${esc(r.cur)}</option>`);
+      if (r.cur) { F('cur').value = r.cur; it.rate = null; rateline(); }
+      F('date').value = r.date || today(); F('time').value = r.time || nowHM();
       if (r.title && !F('title').value) F('title').value = r.title;
+      if (r.items?.length && !F('notes').value.trim()) F('notes').value = 'Items: ' + r.items.join(', ');
       conv(); splitbox();
-      st.className = 'status'; st.textContent = r.amount != null ? `Found ${fmt(r.amount, r.cur)}. Please check it matches the receipt.` : 'Couldn’t spot the total. Please type it in.';
-    } catch (x) { st.className = 'status'; st.textContent = 'Couldn’t read the photo here (needs signal the first time). Please type the details.'; }
+      st.className = 'status'; st.textContent = r.amount != null ? `Found ${fmt(r.amount, r.cur)}${r.items?.length ? ` and ${r.items.length} item${r.items.length > 1 ? 's' : ''} (in Notes)` : ''}. Please check it matches the receipt.` : 'Couldn’t spot the total. Please type it in.';
+    } catch (x) { console.warn(x); st.className = 'status'; st.textContent = 'Couldn’t read that here (needs signal the first time). Please type the details.'; }
   };
   const o1 = q('#ocr'), o2 = q('#ocrcam'); if (o1) o1.onchange = ocrIn; if (o2) o2.onchange = ocrIn;
   const back = () => { const b = S.back || 'statement'; S.edit = null; setTab(b === 'log' ? 'statement' : b); };
@@ -1063,6 +1283,7 @@ function mountLog(root) {
     const files = [...keep, ...(await storeFiles(S.tripId, add))];
     const custom = {}; for (const x of mem) { const v = Number(it.split.custom[x.id]); if (v) custom[x.id] = v; }
     const details = {}; for (const k in it.details) if (it.details[k] !== '' && it.details[k] != null) details[k] = typeof it.details[k] === 'boolean' ? it.details[k] : String(it.details[k]);
+    if (it.cat === 'stay') { const od = it.details || {}; if (od.shareAll) { details.shareAll = true; details.who = od.who || []; } else if (it.split.mode === 'equal') details.who = it.split.ids.filter(id => mem.some(x => x.id === id)); else if (od.who) details.who = od.who; }
     const doc = {
       cat: it.cat, title, date: F('date').value || (it.cat === 'stay' ? details.checkIn || '' : (details.depart || '').slice(0, 10)), time: F('time').value || '', amount: a, cur, rate: rate > 0 && rate !== tr && !newRate ? rate : null,
       paidBy: F('paidBy').value || '', split: a ? { mode: it.split.mode, ids: it.split.ids.filter(id => mem.some(x => x.id === id)), custom } : { mode: 'none', ids: [], custom: {} },
@@ -1137,7 +1358,7 @@ function reportHTML() {
   <h2 class="pb">Settle up (SGD)</h2><table>${tx.length ? tx.map(x => tr([`${esc(nameOf(x.from))} pays ${esc(nameOf(x.to))}`, fmt(x.amount, 'SGD')])).join('') : tr(['Everyone is square', ''])}</table>
   <h2 class="pb">Each person</h2><table>${tr(['Name', 'Paid', 'Share', 'Balance'], 'th')}${members().map(m => tr([esc(m.name), fmt(b[m.id].paid, 'SGD'), fmt(b[m.id].share, 'SGD'), fmt(r2(b[m.id].net), 'SGD')])).join('')}</table>
   ${flights.length ? `<h2 class="pb">Flights</h2><table>${tr(['Flight', 'Departs', 'Arrives', 'Booking'], 'th')}${flights.map(f => { const d = f.details || {}; return tr([esc(flightHead(f)), esc(`${d.from || ''} ${d.fromTerminal || ''} ${dshort(d.depart)} ${hm(d.depart)}`), esc(`${d.to || ''} ${d.toTerminal || ''} ${dshort(d.arrive)} ${hm(d.arrive)}`), esc([d.ref, d.pnr].filter(Boolean).join(' / '))]); }).join('')}</table>` : ''}
-  ${stays.length ? `<h2 class="pb">Hotels</h2><table>${tr(['Hotel', 'Dates', 'Reservation', 'Cost'], 'th')}${stays.map(s => { const d = s.details || {}; return tr([esc(s.title), esc(`${dshort(d.checkIn)} – ${dshort(d.checkOut)}`), esc(d.ref || ''), Number(s.amount) ? fmt(Number(s.amount), s.cur) : '']); }).join('')}</table>` : ''}
+  ${stays.length ? `<h2 class="pb">Hotels</h2><table>${tr(['Hotel and room', 'Dates', 'Staying', 'Reservation', 'Cost'], 'th')}${stays.map(s => { const d = s.details || {}; return tr([esc(itemLabel(s)), esc(`${dshort(d.checkIn)} – ${dshort(d.checkOut)}`), esc(staying(s)), esc(d.ref || ''), Number(s.amount) ? fmt(Number(s.amount), s.cur) : '']); }).join('')}</table>` : ''}
   <h2 class="pb">Statement</h2><table>${tr(['Date', 'Description', 'Paid by / split', 'Amount', 'SGD'], 'th')}${exp.map(i => { const s = toSGD(Number(i.amount), i.cur, i.rate); return tr([esc(dshort(itemDate(i))), esc(i.title), esc((i.split?.mode === 'none' ? '' : nameOf(i.paidBy) + ' · ') + splitText(i)), fmt(Number(i.amount), i.cur), s == null ? '—' : fmt(s, 'SGD')]); }).join('')}${tr(['', '<b>Total</b>', '', '', `<b>${fmt(total, 'SGD')}</b>`])}</table>
   ${pays.length ? `<h2 class="pb">Transfers</h2><table>${pays.map(p => tr([esc(dshort(p.date)), `${esc(nameOf(p.from))} paid ${esc(nameOf(p.to))}`, fmt(Number(p.amount), 'SGD')])).join('')}</table>` : ''}
   <p class="pb rnote">Rates per 1 SGD: ${esc(Object.entries(t.rates || {}).map(([c, r]) => `${c} ${r}`).join(', ') || 'SGD only')}. Exported ${esc(new Date().toLocaleString('en-SG'))} from Splitwiser.</p></div>`;
@@ -1187,7 +1408,7 @@ document.addEventListener('paste', e => { const fs = droppedFiles(e.clipboardDat
 document.addEventListener('dragover', e => { if ([...(e.dataTransfer?.types || [])].includes('Files')) e.preventDefault(); });
 document.addEventListener('drop', e => { if (![...(e.dataTransfer?.types || [])].includes('Files')) return; e.preventDefault(); takeFiles(droppedFiles(e.dataTransfer)); });
 document.addEventListener('change', e => {
-  const sc = e.target.closest?.('input[data-scan]'); if (!sc) return; const fl = sc.files[0]; sc.value = ''; if (fl) addBookingsInTrip(sc.dataset.scan, fl);
+  const sc = e.target.closest?.('input[data-scan]'); if (!sc) return; const fls = [...sc.files]; sc.value = ''; if (fls.length) addBookingsInTrip(sc.dataset.scan, fls);
 });
 document.addEventListener('click', async e => {
   const nb = e.target.closest('[data-tab]'); if (nb && S.view === 'trip') { const t = nb.dataset.tab; if (t === 'log') { S.edit = null; S.back = null; } setTab(t); return; }
@@ -1258,6 +1479,18 @@ document.addEventListener('click', async e => {
   }
   else if (act === 'pdf') exportPDF($('#expst'));
   else if (act === 'xlsx') exportExcel($('#expst'));
+  else if (act === 'addroom') { const r = S.items.find(i => i.id === a.dataset.id); if (!r) return; const d = r.details || {};
+    const g = hotelGroups(S.items.filter(i => i.cat === 'stay')).find(g => g.rooms.some(x => x.id === r.id)); const shared = !!g && hotelShared(g);
+    bookingSheet('stay', { title: r.title, cur: r.cur, details: { checkIn: d.checkIn, checkInTime: d.checkInTime, checkOut: d.checkOut, checkOutTime: d.checkOutTime, address: d.address, phone: d.phone, ...(shared ? { shareAll: true } : {}) } },
+      async x => {
+        if (!shared) return saveBooking(x);
+        // hotel total is shared: the new room's people join everyone already staying there
+        const everyone = [...new Set([...g.rooms.flatMap(roomWho), ...(x.details?.who || [])])]; const sp = { mode: 'equal', ids: everyone, custom: {} };
+        if (Number(x.amount) > 0) x.split = sp; await saveBooking(x); let missed = 0;
+        for (const rm of g.rooms) if (Number(rm.amount) > 0) { if (canEditItem(rm)) await S.store.updItem(S.tripId, rm.id, { split: sp }); else missed++; }
+        if (missed) toast('Room added. Ask the trip creator to tap “Share hotel total” again so the other rooms include the new people.');
+      }); }
+  else if (act === 'hmode') { const g = hotelGroups(S.items.filter(i => i.cat === 'stay')).find(g => g.rooms.some(x => x.id === a.dataset.id)); if (g && (a.dataset.v === 'all') !== hotelShared(g)) setHotelMode(g, a.dataset.v === 'all'); }
   else if (act === 'addbk') { if (a.dataset.k === 'flight' && !isOwner()) return toast('Only the trip creator can add flights.'); bookingSheet(a.dataset.k, {}, d => saveBooking(d)); }
   else if (act === 'flight' || act === 'hotel' || act === 'transport' || act === 'activity') { const it = S.items.find(i => i.id === a.dataset.id); if (it) ({ flight: flightSheet, hotel: hotelSheet, transport: transportSheet, activity: transportSheet })[act](it); }
   else if (act === 'edit') { const it = S.items.find(i => i.id === a.dataset.id); if (it) (canEditItem(it) ? editItem : viewItem)(it); }
