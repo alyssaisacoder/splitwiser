@@ -583,10 +583,10 @@ function mountWizard(root) {
     <dl class="kv"><dt>Trip</dt><dd>${esc(w.name)}</dd><dt>Dates</dt><dd>${esc(drange(w.start, w.end) || 'Not set')}</dd><dt>People</dt><dd>${Number(w.pax)} including you</dd><dt>Currencies</dt><dd>${esc(['SGD', ...wizCurs()].join(', '))}</dd><dt>Trip password</dt><dd>${esc(w.pw)}</dd></dl>
     <h2>Flights</h2><div class="bk">${fl.map(b => bookingCard(b, 'disabled')).join('') || '<div class="empty">No flights added.</div>'}</div>
     <h2>Hotels</h2><div class="bk">${ho.map(b => bookingCard(b, 'disabled')).join('') || '<div class="empty">No hotels added.</div>'}</div>
-    <label class="confirm"><input type="checkbox" id="wok" ${w.ok ? 'checked' : ''}> I’ve checked the trip dates, number of people and flights, and they’re correct.</label>`;
+    <label class="confirm${w.ok ? ' ok' : ''}"><input type="checkbox" id="wok" ${w.ok ? 'checked' : ''}> I’ve checked the trip dates, number of people and flights, and they’re correct.</label>`;
   }
   root.innerHTML = body + `<p class="err" id="werr"></p><div class="wfoot"><button class="btn" id="wback">${w.step === 1 ? 'Cancel' : 'Back'}</button><button class="btn primary" id="wnext">${w.step === 6 ? 'Create trip' : 'Next'}</button></div>`;
-  if (w.step === 6) root.querySelector('#wok').onchange = e => { w.ok = e.target.checked; };
+  if (w.step === 6) root.querySelector('#wok').onchange = e => { w.ok = e.target.checked; e.target.closest('.confirm').classList.toggle('ok', w.ok); if (w.ok) err(''); };
   const q = s => root.querySelector(s); const err = m => { q('#werr').textContent = m; };
   const keep = () => { for (const el of root.querySelectorAll('input[name]')) if (el.name in w) w[el.name] = el.value; };
   if (w.step === 2) {
