@@ -21,7 +21,7 @@ service cloud.firestore {
       return noLink(d.get('title', '')) && noLink(d.get('notes', '')) && short(d.get('title', ''), 200) && short(d.get('notes', ''), 2000)
         && x is map && noLink(x.get('address', '')) && noLink(x.get('ref', '')) && noLink(x.get('pnr', '')) && noLink(x.get('from', '')) && noLink(x.get('to', ''))
         && noLink(x.get('fromName', '')) && noLink(x.get('toName', '')) && noLink(x.get('airline', '')) && noLink(x.get('room', '')) && noLink(x.get('phone', ''))
-        && noLink(x.get('seats', '')) && noLink(x.get('gate', '')) && noLink(x.get('flightNo', ''));
+        && noLink(x.get('seats', '')) && noLink(x.get('gate', '')) && noLink(x.get('flightNo', '')) && noLink(x.get('place', ''));
     }
     function short(v, n) { return !(v is string) || v.size() <= n; }
     function isFlight(d) { return d.get('cat', '') == 'flight'; }
