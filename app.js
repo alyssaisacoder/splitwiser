@@ -13,6 +13,7 @@ const DETAILS = {
   flight: [['airline', 'Airline'], ['flightNo', 'Flight no.'], ['from', 'From (airport code)'], ['fromTerminal', 'Departure terminal'], ['to', 'To (airport code)'], ['toTerminal', 'Arrival terminal'],
     ['depart', 'Departs (local time)', 'datetime-local'], ['arrive', 'Arrives (local time)', 'datetime-local'], ['gate', 'Gate'], ['ref', 'Booking / reservation no.'], ['pnr', 'Airline booking code (PNR)'], ['seats', 'Seats'], ['fromName', 'From airport name'], ['toName', 'To airport name']],
   transport: [['from', 'From'], ['to', 'To'], ['depart', 'Departs', 'datetime-local'], ['ref', 'Booking ref']],
+  activity: [['depart', 'Date and time', 'datetime-local'], ['place', 'Place or address'], ['ref', 'Booking ref']],
   stay: [['checkIn', 'Check-in', 'date'], ['checkOut', 'Check-out', 'date'], ['address', 'Address'], ['ref', 'Reservation no.'], ['room', 'Room'], ['phone', 'Hotel phone']]
 };
 const KEEP_FILES_DAYS = 365; // photos and PDFs are deleted this many days after the trip's end date
@@ -487,7 +488,8 @@ const ICONS = {
   trip: '<circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6M16 4.5a3 3 0 0 1 0 6M18 14c1.9.7 3 2.6 3 6"/>'
 };
 const TABS = [['overview', 'Overview'], ['statement', 'Statement'], ['log', 'Log'], ['owes', 'Owes'], ['trip', 'People']];
-function setTab(t) { if (S.tab === 'log' && t !== 'log') S.edit = null; S.tab = t; ls.set('tt-tab', t); render(); scrollTo(0, 0); }
+function setTab(t) { if (S.tab === 'log' && t !== 'log') S.edit = null; S.tab = t; ls.set('tt-tab', t); scrollTo(0, 0); render(); scrollTo(0, 0); }
+try { history.scrollRestoration = 'manual'; } catch (e) { }
 function render(fromData) {
   const inTrip = S.ready && S.view === 'trip';
   document.body.classList.toggle('hasnav', inTrip);
@@ -650,7 +652,7 @@ function bookingCard(b, attrs) {
     <div class="leg">${legRow(hm(d.depart), [d.from, d.fromTerminal].filter(Boolean).join(' '), dshort(d.depart || b.date))}${legRow(hm(d.arrive), [d.to, d.toTerminal].filter(Boolean).join(' '), dshort(d.arrive))}</div>
     <div class="chips2">${d.ref ? `<span>Booking ${esc(d.ref)}</span>` : ''}${d.gate ? `<span>Gate ${esc(d.gate)}</span>` : ''}${b.id ? `<span class="${myFl(b.id).seatDone ? 'ok' : ''}">${myFl(b.id).seatDone ? 'Seat picked' : 'Seat not picked'}</span><span class="${myFl(b.id).checkinDone ? 'ok' : ''}">${myFl(b.id).checkinDone ? 'Checked in' : 'Not checked in'}</span>` : ''}${fileCount(b) ? `<span class="ok">${fileCount(b) > 1 ? fileCount(b) + ' files' : 'Ticket attached'}</span>` : ''}</div></button>`;
   if (b.cat === 'stay') { const n = nights(d.checkIn, d.checkOut); return `<button class="bkc" style="--c:${CATS.stay.c}" ${attrs}><div class="t">${esc(b.title || 'Hotel')}</div><div class="nightband"><b>${esc(dshort(d.checkIn) || 'Dates TBC')}${d.checkOut ? ' → ' + esc(dshort(d.checkOut)) : ''}</b>${n ? `<span class="muted">${n} night${n > 1 ? 's' : ''}</span>` : ''}</div><div class="sub">${[d.address, d.ref ? 'Reservation ' + d.ref : '', fileCount(b) ? (fileCount(b) > 1 ? fileCount(b) + ' files' : '1 file') : ''].filter(Boolean).map(esc).join(' · ')}</div></button>`; }
-  return `<button class="bkc" style="--c:${CATS.transport.c}" ${attrs}><div class="t">${esc(b.title)}</div><div class="sub">${esc([d.from && d.to ? d.from + ' → ' + d.to : '', d.depart ? dshort(d.depart) + ' ' + hm(d.depart) : (b.date ? dshort(b.date) : ''), d.ref ? 'Ref ' + d.ref : '', fileCount(b) ? (fileCount(b) > 1 ? fileCount(b) + ' tickets/files' : 'Ticket attached') : ''].filter(Boolean).join(' · '))}</div></button>`;
+  return `<button class="bkc" style="--c:${(CATS[b.cat] || CATS.transport).c}" ${attrs}><div class="t">${esc(b.title)}</div><div class="sub">${esc([d.place || '', d.from && d.to ? d.from + ' → ' + d.to : '', d.depart ? dshort(d.depart) + ' ' + hm(d.depart) : (b.date ? dshort(b.date) : ''), d.ref ? 'Ref ' + d.ref : '', fileCount(b) ? (fileCount(b) > 1 ? fileCount(b) + ' tickets/files' : 'Ticket attached') : ''].filter(Boolean).join(' · '))}</div></button>`;
 }
 function legRow(time, place, date) { return `<span class="tm">${esc(time || '--:--')}</span><span class="pl">${esc(place || '')}</span><span class="dt">${esc(date)}</span>`; }
 function bookingFromFlight(f) { return { cat: 'flight', title: [f.flightNo, f.from && f.to ? f.from + ' → ' + f.to : ''].filter(Boolean).join(' '), date: (f.depart || '').slice(0, 10), time: hm(f.depart), amount: null, cur: 'SGD', rate: null, paidBy: '', split: { mode: 'none', ids: [], custom: {} }, details: Object.fromEntries(Object.entries(f).filter(([, v]) => v)), notes: '' }; }
@@ -672,7 +674,7 @@ async function scanBooking(kind, file, st, curs) {
 function bookingSheet(kind, b, onSave, onDelete) {
   const add = [...((b && b.pend) || [])]; b = JSON.parse(JSON.stringify({ ...(b || {}), pend: undefined })); const d = b.details || {}; const keep = filesOf(b);
   const fields = DETAILS[kind];
-  openSheet(`<form class="form" id="bf" novalidate><h2>${kind === 'flight' ? 'Flight' : kind === 'stay' ? 'Hotel' : 'Transport'}</h2>
+  openSheet(`<form class="form" id="bf" novalidate><h2>${kind === 'flight' ? 'Flight' : kind === 'stay' ? 'Hotel' : kind === 'activity' ? 'Activity' : 'Transport'}</h2>
   ${kind !== 'flight' ? `<label>${kind === 'stay' ? 'Hotel name' : 'What'}<input name="title" value="${esc(b.title || '')}"></label>` : ''}
   <div class="row">${fields.map(([k, l, ty]) => `<label>${l}<input data-d="${k}" type="${ty || 'text'}" value="${esc(ty === 'datetime-local' ? String(d[k] || '').slice(0, 16) : d[k] || '')}" ${kind === 'flight' && (k === 'from' || k === 'to') ? 'maxlength="40" style="text-transform:uppercase"' : ''}></label>`).join('')}</div>
   <label>Notes<textarea name="notes" rows="2">${esc(b.notes || '')}</textarea></label><div id="batt"></div>
@@ -741,8 +743,8 @@ function hotelSheet(it) {
 }
 function transportSheet(it) {
   const d = it.details || {};
-  const rows = [['From', d.from], ['To', d.to], ['Departs', d.depart ? dlong(d.depart.slice(0, 10)) + ' ' + hm(d.depart) : (it.date ? dlong(it.date) + (it.time ? ' ' + it.time : '') : '')], ['Booking ref', d.ref], ['Cost', Number(it.amount) > 0 ? fmt(Number(it.amount), it.cur) : ''], ['Notes', it.notes]].filter(r => r[1]);
-  openSheet(`<div class="form"><h2>${esc(it.title || 'Transport')}</h2><dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+  const rows = [['Place', d.place], ['From', d.from], ['To', d.to], [it.cat === 'activity' ? 'When' : 'Departs', d.depart ? dlong(d.depart.slice(0, 10)) + ' ' + hm(d.depart) : (it.date ? dlong(it.date) + (it.time ? ' ' + it.time : '') : '')], ['Booking ref', d.ref], ['Cost', Number(it.amount) > 0 ? fmt(Number(it.amount), it.cur) : ''], ['Notes', it.notes]].filter(r => r[1]);
+  openSheet(`<div class="form"><h2>${esc(it.title || CATS[it.cat]?.l || 'Transport')}</h2><dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
     ${filesList(it) || (canEditItem(it) ? '<p class="muted small" style="margin:0">No ticket attached. Tap Edit to add a PDF or screenshot.</p>' : '')}${canEditItem(it) ? '' : lockNote(it)}
     <div class="actions">${canEditItem(it) ? '<button class="btn" id="tedit">Edit, add ticket or cost</button>' : ''}<span class="sp"></span><button class="btn primary" data-act="close">Done</button></div></div>`, sh => { wireFiles(sh, it); const e = sh.querySelector('#tedit'); if (e) e.onclick = () => { closeSheet(); editItem(it); }; });
 }
@@ -759,7 +761,7 @@ function downloadICS(it) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([ics], { type: 'text/calendar' })); a.download = (d.flightNo || 'flight').replace(/\W/g, '') + '.ics'; document.body.appendChild(a); a.click(); a.remove();
 }
 function viewItem(it) {
-  if (it.cat === 'flight') return flightSheet(it); if (it.cat === 'stay') return hotelSheet(it); if (it.cat === 'transport') return transportSheet(it);
+  if (it.cat === 'flight') return flightSheet(it); if (it.cat === 'stay') return hotelSheet(it); if (it.cat === 'transport' || it.cat === 'activity') return transportSheet(it);
   const amt = Number(it.amount); const sgd = toSGD(amt, it.cur, it.rate); const sp = it.split || {};
   const who = sp.mode === 'none' ? 'Not split' : sp.mode === 'custom' ? Object.keys(sp.custom || {}).filter(k => Number(sp.custom[k])).map(nameOf).join(', ') : (sp.ids?.length ? sp.ids : active().map(m => m.id)).map(nameOf).join(', ');
   const rows = [['Category', CATS[it.cat]?.l || 'Other'], ['Date', it.date ? dlong(it.date) + (it.time ? ' ' + it.time : '') : ''], ['Amount', amt > 0 ? fmt(amt, it.cur) + (it.cur && it.cur !== 'SGD' && sgd != null ? ' ≈ ' + fmt(sgd, 'SGD') : '') : ''],
@@ -784,6 +786,7 @@ function overviewView() {
   const its = expenses(); const key = i => (i.details?.depart || itemDate(i)) + (i.time || '');
   const flights = its.filter(i => i.cat === 'flight').sort((a, c) => key(a).localeCompare(key(c)));
   const trans = its.filter(i => i.cat === 'transport').sort((a, c) => key(a).localeCompare(key(c)));
+  const acts = its.filter(i => i.cat === 'activity').sort((a, c) => key(a).localeCompare(key(c)));
   const stays = its.filter(i => i.cat === 'stay').sort((a, c) => itemDate(a).localeCompare(itemDate(c)));
   const me = myId(); const mine = me && b[me] ? b[me].share : null;
   let h = '';
@@ -797,6 +800,8 @@ function overviewView() {
   h += flights.length ? `<div class="bk">${flights.map(f => bookingCard(f, `data-act="flight" data-id="${esc(f.id)}"`)).join('')}</div>` : `<div class="empty">No flights yet.${isOwner() ? '' : ' The trip creator adds them.'}</div>`;
   h += `<div class="sech"><h2>Trains & transport</h2><button class="linkbtn" data-act="addbk" data-k="transport">+ Add</button></div>`;
   h += trans.length ? `<div class="bk">${trans.map(f => bookingCard(f, `data-act="transport" data-id="${esc(f.id)}"`)).join('')}</div>` : `<div class="empty">No trains or transfers yet. Add one with its PDF or screenshot ticket.</div>`;
+  h += `<div class="sech"><h2>Activities & tickets</h2><button class="linkbtn" data-act="addbk" data-k="activity">+ Add</button></div>`;
+  h += acts.length ? `<div class="bk">${acts.map(f => bookingCard(f, `data-act="activity" data-id="${esc(f.id)}"`)).join('')}</div>` : `<div class="empty">No activities yet. Add one with its PDF or screenshot ticket, e.g. a theme park, museum or show.</div>`;
   h += `<div class="sech"><h2>Hotels</h2><label class="linkbtn">+ Screenshot<input type="file" accept="image/*" hidden data-scan="stay"></label><button class="linkbtn" data-act="addbk" data-k="stay">+ Type</button></div>`;
   h += stays.length ? `<div class="bk">${stays.map(s => bookingCard(s, `data-act="hotel" data-id="${esc(s.id)}"`)).join('')}</div>` : `<div class="empty">No hotels yet.</div>`;
   const ck = Object.keys(CATS).filter(k => cats[k] > 0);
@@ -1254,7 +1259,7 @@ document.addEventListener('click', async e => {
   else if (act === 'pdf') exportPDF($('#expst'));
   else if (act === 'xlsx') exportExcel($('#expst'));
   else if (act === 'addbk') { if (a.dataset.k === 'flight' && !isOwner()) return toast('Only the trip creator can add flights.'); bookingSheet(a.dataset.k, {}, d => saveBooking(d)); }
-  else if (act === 'flight' || act === 'hotel' || act === 'transport') { const it = S.items.find(i => i.id === a.dataset.id); if (it) ({ flight: flightSheet, hotel: hotelSheet, transport: transportSheet })[act](it); }
+  else if (act === 'flight' || act === 'hotel' || act === 'transport' || act === 'activity') { const it = S.items.find(i => i.id === a.dataset.id); if (it) ({ flight: flightSheet, hotel: hotelSheet, transport: transportSheet, activity: transportSheet })[act](it); }
   else if (act === 'edit') { const it = S.items.find(i => i.id === a.dataset.id); if (it) (canEditItem(it) ? editItem : viewItem)(it); }
   else if (act === 'payinfo') {
     const p = S.items.find(i => i.id === a.dataset.id); if (!p) return;
